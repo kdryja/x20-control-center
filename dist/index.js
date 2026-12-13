@@ -61,10 +61,20 @@ function Content() {
     const [err, setErr] = React.useState(null);
     const [tdpDraft, setTdpDraft] = React.useState(null);
     const tdpTimer = React.useRef(null);
+    // Every slider move bumps tdpMove; every move and every finished save bumps tdpGen.
+    // A save lets go of the slider only if no newer move came in while it ran, and a
+    // poll that was in flight across a move or a save is dropped (the next one catches
+    // up). Without this, a save finishing mid-adjustment snapped the slider back to
+    // the value it had just saved.
+    const tdpMove = React.useRef(0);
+    const tdpGen = React.useRef(0);
 
     const refresh = async () => {
+        const gen = tdpGen.current;
         try {
-            setSt(await getState());
+            const next = await getState();
+            if (gen !== tdpGen.current) return;
+            setSt(next);
             setErr(null);
         } catch (e) {
             setErr(String(e));
@@ -93,17 +103,24 @@ function Content() {
     };
 
     const onTdp = (value) => {
+        const move = ++tdpMove.current;
+        tdpGen.current++;
         setTdpDraft(value);
         if (tdpTimer.current) clearTimeout(tdpTimer.current);
         tdpTimer.current = setTimeout(async () => {
+            tdpTimer.current = null;
+            let next = null;
+            let error = null;
             try {
-                setSt(await setTdp(value));
-                setErr(null);
+                next = await setTdp(value);
             } catch (e) {
-                setErr(String(e));
-            } finally {
-                setTdpDraft(null);
+                error = String(e);
             }
+            tdpGen.current++;
+            if (move !== tdpMove.current) return;  // moved on meanwhile; the newer save takes over
+            if (next) setSt(next);
+            setErr(error);
+            setTdpDraft(null);
         }, 400);
     };
 
