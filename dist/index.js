@@ -113,6 +113,21 @@ function useDraftSlider(send, gen, setSt, setErr, refresh) {
 
 const sendLights = (group, key) => (value) => setLights({ [group]: { [key]: value } });
 
+const RING_EFFECTS = [
+    { data: "static", label: "Static" },
+    { data: "breathe", label: "Breathing" },
+    { data: "strobe", label: "Strobe" },
+    { data: "cycle", label: "Colour cycle" },
+    { data: "rainbow", label: "Rainbow" },
+];
+const RING_SPEEDS = ["slow", "medium", "fast"];
+const sendRingSpeed = (value) => setLights({ rings: { speed: RING_SPEEDS[value - 1] || "medium" } });
+const notches3 = (a, b, c) => [
+    { notchIndex: 0, label: a, value: 1 },
+    { notchIndex: 1, label: b, value: 2 },
+    { notchIndex: 2, label: c, value: 3 },
+];
+
 function Content() {
     const [st, setSt] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -158,6 +173,7 @@ function Content() {
     const [satDraft, onSat] = slider(sendLights("rings", "saturation"));
     const [ringDraft, onRingBrightness] = slider(sendLights("rings", "brightness"));
     const [levelDraft, onLevel] = slider(sendLights("xbox_light", "level"));
+    const [speedDraft, onSpeed] = slider(sendRingSpeed);
 
     let desc = "Holds the battery at 80%. The X20 firmware only supports 80% or full.";
     if (st && st.charge_limit === null) desc += " Not set from here yet.";
@@ -189,34 +205,54 @@ function Content() {
         const xbox = lt.xbox_light;
         const hue = hueDraft ?? rings.hue;
         const sat = satDraft ?? rings.saturation;
+        const effect = rings.effect || "static";
+        const animated = effect !== "static";
+        const coloured = effect === "static" || effect === "breathe" || effect === "strobe";
+        const speedIndex = RING_SPEEDS.indexOf(rings.speed) + 1 || 2;
         const ringRows = rings.enabled && lt.pad_present ? [
-            h(DFL.PanelSectionRow, { key: "hue" },
+            h(DFL.PanelSectionRow, { key: "effect" },
+                h(DFL.DropdownItem, {
+                    label: "Effect",
+                    rgOptions: RING_EFFECTS,
+                    selectedOption: effect,
+                    disabled: busy,
+                    onChange: (opt) => run((v) => setLights({ rings: { effect: v } }))(opt.data),
+                })),
+            coloured ? h(DFL.PanelSectionRow, { key: "hue" },
                 h(DFL.SliderField, {
                     label: "Colour",
                     description: h("span", null, swatch(hsvColor(hue, sat)), `Hue ${hue}°`),
                     value: hue, min: 0, max: 359, step: 1,
                     onChange: onHue,
-                })),
-            h(DFL.PanelSectionRow, { key: "sat" },
+                })) : null,
+            coloured ? h(DFL.PanelSectionRow, { key: "sat" },
                 h(DFL.SliderField, {
                     label: "Saturation", value: sat, min: 0, max: 100, step: 1,
                     showValue: true, valueSuffix: "%", onChange: onSat,
-                })),
+                })) : null,
             h(DFL.PanelSectionRow, { key: "bright" },
                 h(DFL.SliderField, {
                     label: "Ring brightness", value: ringDraft ?? rings.brightness, min: 0, max: 100, step: 1,
+                    description: animated ? "Effects have three brightness steps." : null,
                     showValue: true, valueSuffix: "%", onChange: onRingBrightness,
                 })),
-        ] : [];
+            animated ? h(DFL.PanelSectionRow, { key: "speed" },
+                h(DFL.SliderField, {
+                    label: "Speed", value: speedDraft ?? speedIndex, min: 1, max: 3, step: 1,
+                    notchCount: 3, notchLabels: notches3("Slow", "Medium", "Fast"), notchTicksVisible: true,
+                    onChange: onSpeed,
+                })) : null,
+            effect === "cycle" || effect === "rainbow" ? h(DFL.PanelSectionRow, { key: "reverse" },
+                h(DFL.ToggleField, {
+                    label: "Reverse direction", checked: !!rings.reverse, disabled: busy,
+                    onChange: run((v) => setLights({ rings: { reverse: v } })),
+                })) : null,
+        ].filter(Boolean) : [];
         const xboxRows = xbox.enabled && lt.pad_present ? [
             h(DFL.PanelSectionRow, { key: "level" },
                 h(DFL.SliderField, {
                     label: "Button brightness", value: levelDraft ?? xbox.level, min: 1, max: 3, step: 1,
-                    notchCount: 3, notchLabels: [
-                        { notchIndex: 0, label: "Low", value: 1 },
-                        { notchIndex: 1, label: "Medium", value: 2 },
-                        { notchIndex: 2, label: "High", value: 3 },
-                    ],
+                    notchCount: 3, notchLabels: notches3("Low", "Medium", "High"),
                     notchTicksVisible: true, onChange: onLevel,
                 })),
             h(DFL.PanelSectionRow, { key: "breathe" },

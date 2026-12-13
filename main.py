@@ -32,7 +32,13 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   the controller is probed again. These reports are volatile; nothing goes to the MCU's flash.
   The power-mask write also blanks the stick rings (Armoury Crate re-sends the ring colour after
   every on/off), so the rings are always sent after it, and a ring change doesn't touch the mask.
-  b4 (apply) may be a flash write, so a ring change from the panel sends only b3 and b5.
+  b4 (apply) may be a flash write, so a ring change from the panel sends only b3 and b5, plus b4
+  when the effect changes (needed for the new effect to take).
+* Ring effects use the same report: 5a b3 00 <effect> R G B <speed> <direction>, effect 0 static,
+  1 breathe, 2 colour cycle, 3 rainbow, 0x0a strobe; speed e1/eb/f5 (slow/medium/fast); direction
+  1 forward, 0 reverse (ally-x20-steamos patch 0011, from kndclark/ally_module and g-helper).
+  Animated effects are dimmed with the 0-3 hardware level, feature 5d ba c5 c4 <level>, sent only
+  when it changes (the MCU may store it). The static colour is scaled in software at level 3.
 """
 import asyncio
 import colorsys
@@ -67,7 +73,11 @@ LED_MASK_DRIVER = 0x0B       # boot | awake | shutdown, what hid-asus-ally write
 LED_MASK_SLEEP = 0x04
 LED_MASK_XBOX = 0x10
 HIDIOCSFEATURE_64 = (3 << 30) | (64 << 16) | (ord("H") << 8) | 0x06
-RING_DEFAULTS = {"enabled": False, "hue": 200, "saturation": 100, "brightness": 67}
+RING_DEFAULTS = {"enabled": False, "hue": 200, "saturation": 100, "brightness": 67,
+                 "effect": "static", "speed": "medium", "reverse": False}
+RING_EFFECTS = {"static": 0x00, "breathe": 0x01, "cycle": 0x02, "rainbow": 0x03, "strobe": 0x0A}
+RING_SPEEDS = {"slow": 0xE1, "medium": 0xEB, "fast": 0xF5}
+_ring_sent = {"level": None, "effect": None}   # what the controller last got; None = resend
 XBOX_DEFAULTS = {"enabled": False, "level": 3, "breathe": False}
 WAKE_SETTLE = 3   # seconds between a wake (or a new controller) and re-sending the lights
 
@@ -262,6 +272,12 @@ def _clean_lights(change):
         rings["saturation"] = num(r["saturation"], 0, 100)
     if "brightness" in r:
         rings["brightness"] = num(r["brightness"], 0, 100)
+    if r.get("effect") in RING_EFFECTS:
+        rings["effect"] = r["effect"]
+    if r.get("speed") in RING_SPEEDS:
+        rings["speed"] = r["speed"]
+    if "reverse" in r:
+        rings["reverse"] = bool(r["reverse"])
     if rings:
         out["rings"] = rings
     x = (change or {}).get("xbox_light") or {}
@@ -282,17 +298,37 @@ def _ring_rgb(rings):
     return round(r * 255), round(g * 255), round(b * 255)
 
 
+def _ring_level(brightness):
+    """0-100 % to the MCU's 0-3 hardware level (for animated effects)."""
+    return 0 if brightness <= 0 else 1 if brightness <= 33 else 2 if brightness <= 66 else 3
+
+
 def _apply_rings(rings, apply=False):
-    """Aura static colour for both rings. Returns False when the controller is missing."""
+    """Aura effect for both rings. apply=True (start, wake) resends everything including b4.
+    Returns False when the controller is missing."""
     node = _pad_node()
     if not node:
         return False
-    scale = rings["brightness"] / 100 if rings["enabled"] else 0
-    r, g, b = (round(c * scale) for c in _ring_rgb(rings))
-    _send(node, "feature", 0x5A, 0xB3, 0x00, 0x00, r, g, b, 0x00, 0x00)
-    _send(node, "feature", 0x5A, 0xB5)
     if apply:
+        _ring_sent.update(level=None, effect=None)
+    effect = RING_EFFECTS.get(rings["effect"], 0) if rings["enabled"] else 0
+    r, g, b = _ring_rgb(rings)
+    if effect == 0:
+        scale = rings["brightness"] / 100 if rings["enabled"] else 0
+        r, g, b = (round(c * scale) for c in (r, g, b))
+        level, speed, direction = 3, 0x00, 0x00
+    else:
+        level = _ring_level(rings["brightness"])
+        speed = RING_SPEEDS.get(rings["speed"], RING_SPEEDS["medium"])
+        direction = 0x00 if rings["reverse"] else 0x01
+    if level != _ring_sent["level"]:
+        _send(node, "feature", 0x5D, 0xBA, 0xC5, 0xC4, level)
+        _ring_sent["level"] = level
+    _send(node, "feature", 0x5A, 0xB3, 0x00, effect, r, g, b, speed, direction)
+    _send(node, "feature", 0x5A, 0xB5)
+    if effect != _ring_sent["effect"]:
         _send(node, "feature", 0x5A, 0xB4)
+        _ring_sent["effect"] = effect
     return True
 
 
@@ -505,7 +541,9 @@ class Plugin:
             except OSError as e:
                 decky.logger.error(f"lights ({why}) failed: {e}")
                 return
-        ring_text = (f"rgb{_ring_rgb(rings)} at {rings['brightness']}%" if rings["enabled"] else "off") \
+        ring_text = (f"{rings['effect']} rgb{_ring_rgb(rings)} at {rings['brightness']}%"
+                     + (f" {rings['speed']}{' reverse' if rings['reverse'] else ''}" if rings["effect"] != "static" else "")
+                     if rings["enabled"] else "off") \
             if got_rings else "controller missing"
         text = f"lights ({why}): rings {ring_text}"
         if xbox_too:

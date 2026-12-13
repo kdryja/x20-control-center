@@ -5,7 +5,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for t
 - **TDP per game.** Separate values on battery and on the charger, applied when the running game changes, when you plug in or unplug, and after sleep.
 - **Charge limit.** 80% or off. That is all the X20 firmware supports (see below).
 - **Travel Mode.** Armoury Crate's 65 W charging cap, toggled from Linux.
-- **Lights.** The stick rings (colour and brightness) and the green Xbox button light (on/off, three brightness levels, breathing).
+- **Lights.** The stick rings (static colour, breathing, strobe, colour cycle or rainbow, with brightness and speed) and the green Xbox button light (on/off, three brightness levels, breathing).
 
 Up to version 0.2.x it was called **X20 Power**. See [Upgrading from X20 Power](#upgrading-from-x20-power).
 
@@ -22,7 +22,7 @@ Use at your own risk.
 |---|---|
 | Charge limit on/off | By charging behaviour: holds at 80%, also overnight on the charger, and resumes charging when switched off. Holding after a reboot isn't confirmed yet. |
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
-| Lights | By eye: both stick rings follow the colour and brightness sliders, and the Xbox button turns on and off with the rings staying lit. The light coming back after sleep isn't confirmed yet. |
+| Lights | By eye: both stick rings follow the colour and brightness sliders, the ring effects work, and the Xbox button turns on and off with the rings staying lit. The lights coming back after sleep isn't confirmed yet. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -72,6 +72,8 @@ On first start, the plugin imports the per-game battery TDP values from SimpleDe
 ## Lights
 
 **Stick rings.** The plugin sets one colour (hue and saturation) for both rings, plus a brightness, using the controller's own Aura "static" effect, as Armoury Crate, g-helper and hhd do: feature report `5a b3 00 00 R G B 00 00` (zone 0 = both rings, effect 0 = static, colour already scaled by brightness), then `5a b5` to set it. At start and after a wake it also sends `5a b4` (apply). It skips that on slider moves, because apply may write to the controller's flash. Turning the rings off sends black.
+
+**Ring effects** use the same report, `5a b3 00 <effect> R G B <speed> <direction>`, with effect `00` static, `01` breathing, `02` colour cycle, `03` rainbow and `0a` strobe; speed `e1`, `eb` or `f5` (slow, medium, fast); and direction `01` forward or `00` reverse. These come from ally-x20-steamos's patch notes, which took them from kndclark/ally_module and g-helper. Animated effects are dimmed with the controller's 0–3 hardware level (feature report `5d ba c5 c4 <level>`), which is sent only when it changes, because the controller may store it. The static colour is scaled in software at level 3. `5a b4` (apply) is sent when the effect changes, which a new effect needs in order to take.
 
 It doesn't use the kernel's LED device (`/sys/class/leds/ally:rgb:joystick_rings`). That device sets the colour with a per-zone report (`5a d1 08 0c` + 4 × RGB), which on the X20 lights only the left ring. ally-x20-steamos documents the same thing as the [Solid dropout](https://github.com/cchulo/ally-x20-steamos/blob/main/patches/kernel/README-hid.md#solid-dropout).
 
