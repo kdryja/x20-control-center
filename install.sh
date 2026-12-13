@@ -1,13 +1,20 @@
 #!/bin/bash
-# Install X20 Power into Decky Loader. Run from the repo folder: sudo ./install.sh
+# Install X20 Control Center into Decky Loader. Run from the repo folder: sudo ./install.sh
+# Also removes the plugin's old folder from when it was called X20 Power (its settings folder stays;
+# the new plugin copies those settings on its first start).
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run with sudo."; exit 1; }
 SRC=$(cd "$(dirname "$0")" && pwd)
 USER_HOME=$(getent passwd "${SUDO_USER:?run with sudo from your user account}" | cut -d: -f6)
-DST="$USER_HOME/homebrew/plugins/x20-power"
-[ -d "$USER_HOME/homebrew/plugins" ] || { echo "Decky Loader not found in $USER_HOME/homebrew"; exit 1; }
+PLUGINS="$USER_HOME/homebrew/plugins"
+DST="$PLUGINS/x20-control-center"
+[ -d "$PLUGINS" ] || { echo "Decky Loader not found in $USER_HOME/homebrew"; exit 1; }
 install -d -o root -g root -m 755 "$DST" "$DST/dist"
-install -o root -g root -m 644 "$SRC/plugin.json" "$SRC/package.json" "$SRC/main.py" "$DST/"
+install -o root -g root -m 644 "$SRC/plugin.json" "$SRC/package.json" "$SRC/main.py" "$SRC/LICENSE" "$SRC/README.md" "$DST/"
 install -o root -g root -m 644 "$SRC/dist/index.js" "$DST/dist/"
+if [ -d "$PLUGINS/x20-power" ]; then
+    rm -rf -- "$PLUGINS/x20-power"
+    echo "Removed the old X20 Power plugin folder (its settings in ~/homebrew/settings/x20-power stay)."
+fi
 systemctl restart plugin_loader
 echo "Installed to $DST and restarted Decky."

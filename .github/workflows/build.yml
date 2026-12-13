@@ -30,10 +30,10 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: x20-power-${{ github.sha }}
+          name: x20-control-center-${{ github.sha }}
           path: |
-            build/x20-power.zip
-            build/x20-power.zip.sha256
+            build/x20-control-center.zip
+            build/x20-control-center.zip.sha256
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -60,14 +60,14 @@ jobs:
       - name: Write the release notes
         run: |
           prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
-          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/x20-power.zip"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/x20-control-center.zip"
           {
             echo "## Install"
             echo
             echo "In Decky, turn on **Settings → General → Developer mode**. Then, in **Settings → Developer**, either:"
             echo
             echo "- use **Install Plugin from URL** with \`$url\`, or"
-            echo "- download \`x20-power.zip\` below and use **Install Plugin from ZIP File**."
+            echo "- download \`x20-control-center.zip\` below and use **Install Plugin from ZIP File**."
             echo
             echo "Installing over an earlier version keeps your settings."
             echo
@@ -75,7 +75,7 @@ jobs:
             echo
             git log --no-merges --format='- %s' ${prev:+"$prev.."}"$GITHUB_REF_NAME"
             echo
-            echo "SHA-256 of \`x20-power.zip\`: \`$(cut -d' ' -f1 build/x20-power.zip.sha256)\`"
+            echo "SHA-256 of \`x20-control-center.zip\`: \`$(cut -d' ' -f1 build/x20-control-center.zip.sha256)\`"
           } > build/notes.md
           cat build/notes.md
 
@@ -83,5 +83,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" build/x20-power.zip build/x20-power.zip.sha256 \
-            --title "X20 Power $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag
+          gh release create "$GITHUB_REF_NAME" build/x20-control-center.zip build/x20-control-center.zip.sha256 \
+            --title "X20 Control Center $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag

@@ -36,7 +36,7 @@ def recv():
 
 send({"id": 0, "method": "Runtime.enable"})
 send({"id": 1, "method": "Runtime.compileScript",
-      "params": {"expression": code, "sourceURL": "x20-power-check.js", "persistScript": False}})
+      "params": {"expression": code, "sourceURL": "x20-control-center-check.js", "persistScript": False}})
 while True:
     msg = recv()
     if msg.get("id") == 1:

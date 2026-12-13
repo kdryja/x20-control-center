@@ -2,11 +2,11 @@
 """Build the plugin ZIP for Decky's "Install Plugin from ZIP File" / "Install Plugin from URL".
 
 Decky expects exactly one top-level folder holding plugin.json, and extracts that folder into
-~/homebrew/plugins/ under the same name. The folder is called x20-power, so an install from the ZIP
-replaces an install.sh install in place and keeps ~/homebrew/settings/x20-power.
+~/homebrew/plugins/ under the same name. The folder is called x20-control-center, so an install from
+the ZIP replaces an install.sh install in place and keeps ~/homebrew/settings/x20-control-center.
 
 Usage: python3 tools/build_zip.py [OUT_DIR]   (default: build/)
-Writes OUT_DIR/x20-power.zip and OUT_DIR/x20-power.zip.sha256. Entries are sorted and carry the
+Writes OUT_DIR/x20-control-center.zip and OUT_DIR/x20-control-center.zip.sha256. Entries are sorted and carry the
 last commit's timestamp, so the same commit always gives the same ZIP.
 """
 import hashlib
@@ -16,7 +16,7 @@ import sys
 import time
 import zipfile
 
-NAME = "x20-power"
+NAME = "x20-control-center"
 FILES = ["plugin.json", "package.json", "main.py", "dist/index.js", "LICENSE", "README.md"]
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

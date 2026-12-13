@@ -1,4 +1,5 @@
-"""X20 Power: charge limit, Travel Mode and per-game TDP for the ROG Xbox Ally X20 (board RC74XA).
+"""X20 Control Center: charge limit, Travel Mode, per-game TDP and the lights of the ROG Xbox
+Ally X20 (board RC74XA). Called X20 Power up to 0.2.x.
 
 Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
 
@@ -13,11 +14,28 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   same way SimpleDeckyTDP does it: all three get the chosen value, clamped to
   each attribute's firmware range. Platform profile follows the TDP
   (quiet < 13 W, balanced < 20 W, performance otherwise).
+* Stick rings go through hid-asus-ally's LED device (ally:rgb:joystick_rings): four zones, each a
+  packed 0xRRGGBB intensity, scaled by brightness 0-255. One colour for all four zones here.
+* Xbox button light (green only). The reports were captured from Armoury Crate 3.1.5 on an X20
+  (BIOS RC74XA.303) by the ally-x20-steamos project (docs/xbox-led-capture.md there), sent to the
+  controller interface (0b05:1b4c) whose report descriptor declares report ID 0x5a:
+    LED power mask   feature  5a d1 09 01 <mask>   boot 0x01, awake 0x02, sleep 0x04,
+                                                   shutdown 0x08, Xbox button 0x10
+    breathing        feature  5a d1 21 02 <0|1> 08
+    level 0-3        output   5d d1 20 01 <level>
+  hid-asus-ally writes the mask at probe (boot | awake | shutdown, plus sleep when its
+  sleep_animation attribute is on) without the Xbox bit, and the controller comes back from sleep
+  with the light dark. So the plugin re-sends the lights at start, after every wake and whenever
+  the controller is probed again. These reports are volatile; nothing goes to the MCU's flash.
 """
 import asyncio
+import colorsys
+import fcntl
 import glob
 import json
 import os
+import shutil
+import time
 
 import decky
 
@@ -33,11 +51,24 @@ SPL, SPPT, FPPT = "ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"
 FALLBACK_RANGES = {SPL: (7, 35), SPPT: (13, 45), FPPT: (19, 55)}   # RC74XA.303
 PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
 BATTERY_DEFAULT_TDP = 15
-SETTINGS = os.path.join(os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/x20-power"), "settings.json")
+SETTINGS = os.path.join(os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/x20-control-center"), "settings.json")
+OLD_SETTINGS = os.path.join(os.path.dirname(os.path.dirname(SETTINGS)), "x20-power", "settings.json")
+HUESYNC_CONFIG = os.path.join(os.path.dirname(os.path.dirname(SETTINGS)), "HueSync", "config.json")
+
+LEDS = "/sys/class/leds/ally:rgb:joystick_rings"
+PAD_HID_ID = "HID_ID=0003:00000B05:00001B4C"
+LED_MASK_DRIVER = 0x0B       # boot | awake | shutdown, what hid-asus-ally writes at probe
+LED_MASK_SLEEP = 0x04
+LED_MASK_XBOX = 0x10
+HIDIOCSFEATURE_64 = (3 << 30) | (64 << 16) | (ord("H") << 8) | 0x06
+RING_DEFAULTS = {"enabled": False, "hue": 200, "saturation": 100, "brightness": 67}
+XBOX_DEFAULTS = {"enabled": False, "level": 3, "breathe": False}
+WAKE_SETTLE = 3   # seconds between a wake (or a new controller) and re-sending the lights
 
 _wmi_lock = asyncio.Lock()        # debugfs dev_id/ctrl_param are shared state
 _settings_lock = asyncio.Lock()   # load-modify-save of settings.json
 _tdp_lock = asyncio.Lock()
+_light_lock = asyncio.Lock()
 
 
 # ---------- small helpers ----------
@@ -202,11 +233,148 @@ def _import_simpledeckytdp(settings):
     return count
 
 
+# ---------- lights ----------
+
+def _lights(settings):
+    rings = {**RING_DEFAULTS, **(settings.get("rings") or {})}
+    xbox = {**XBOX_DEFAULTS, **(settings.get("xbox_light") or {})}
+    return rings, xbox
+
+
+def _clean_lights(change):
+    """Validate a partial {"rings": {...}, "xbox_light": {...}} update from the panel."""
+    def num(value, lo, hi):
+        return max(lo, min(hi, int(value)))
+    out = {}
+    r = (change or {}).get("rings") or {}
+    rings = {}
+    if "enabled" in r:
+        rings["enabled"] = bool(r["enabled"])
+    if "hue" in r:
+        rings["hue"] = num(r["hue"], 0, 359)
+    if "saturation" in r:
+        rings["saturation"] = num(r["saturation"], 0, 100)
+    if "brightness" in r:
+        rings["brightness"] = num(r["brightness"], 0, 100)
+    if rings:
+        out["rings"] = rings
+    x = (change or {}).get("xbox_light") or {}
+    xbox = {}
+    if "enabled" in x:
+        xbox["enabled"] = bool(x["enabled"])
+    if "level" in x:
+        xbox["level"] = num(x["level"], 0, 3)
+    if "breathe" in x:
+        xbox["breathe"] = bool(x["breathe"])
+    if xbox:
+        out["xbox_light"] = xbox
+    return out
+
+
+def _ring_rgb(rings):
+    r, g, b = colorsys.hsv_to_rgb((rings["hue"] % 360) / 360, rings["saturation"] / 100, 1.0)
+    return round(r * 255), round(g * 255), round(b * 255)
+
+
+def _apply_rings(rings):
+    """Returns False when the ring LED device is missing."""
+    if not os.path.isdir(LEDS):
+        return False
+    r, g, b = _ring_rgb(rings)
+    packed = (r << 16) | (g << 8) | b
+    _write(f"{LEDS}/multi_intensity", " ".join([str(packed)] * 4))
+    # The multicolor class only sends a colour to the device on a brightness write.
+    _write(f"{LEDS}/brightness", round(rings["brightness"] * 255 / 100) if rings["enabled"] else 0)
+    return True
+
+
+def _pad_node():
+    """/dev/hidrawN of the controller interface that takes report 0x5a, or None."""
+    for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        if PAD_HID_ID not in (_read(f"{d}/device/uevent", "") or "").splitlines():
+            continue
+        try:
+            with open(f"{d}/device/report_descriptor", "rb") as f:
+                if b"\x85\x5a" in f.read():
+                    return "/dev/" + os.path.basename(d)
+        except OSError:
+            continue
+    return None
+
+
+def _send(node, kind, *data):
+    buf = bytearray(64)
+    buf[: len(data)] = bytes(data)
+    fd = os.open(node, os.O_RDWR)
+    try:
+        if kind == "feature":
+            fcntl.ioctl(fd, HIDIOCSFEATURE_64, bytes(buf))
+        else:
+            os.write(fd, bytes(buf))
+    finally:
+        os.close(fd)
+
+
+def _apply_xbox(xbox):
+    """Returns False when the controller's hidraw node is missing."""
+    node = _pad_node()
+    if not node:
+        return False
+    mask = LED_MASK_DRIVER | (LED_MASK_SLEEP if _read(f"{LEDS}/sleep_animation") == "1" else 0)
+    if xbox["enabled"]:
+        mask |= LED_MASK_XBOX
+    _send(node, "feature", 0x5A, 0xD1, 0x09, 0x01, mask)
+    if xbox["enabled"]:
+        _send(node, "feature", 0x5A, 0xD1, 0x21, 0x02, 1 if xbox["breathe"] else 0, 0x08)
+        # A level write is what lights the button again after the controller resets.
+        _send(node, "output", 0x5D, 0xD1, 0x20, 0x01, xbox["level"])
+    return True
+
+
+def _asleep_seconds():
+    """Grows by the time spent suspended: CLOCK_MONOTONIC stops during sleep, CLOCK_BOOTTIME doesn't."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def _pad_instance():
+    """Changes whenever hid-asus-ally probes the controller again (new HID device instance)."""
+    return os.path.realpath(LEDS) if os.path.isdir(LEDS) else None
+
+
+def _import_huesync(settings):
+    """One-time import of HueSync's default ring setting. Returns True when something was imported."""
+    if settings.get("huesync_imported"):
+        return False
+    settings["huesync_imported"] = True
+    try:
+        with open(HUESYNC_CONFIG) as f:
+            per_app = json.load(f)["huesync_config"]["perApp"]
+        src = (per_app.get("0") if isinstance(per_app, dict) else per_app[0])["defaultSetting"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return False
+    rings = settings.setdefault("rings", {})
+    rings.setdefault("enabled", bool(src.get("ledEnabled")))
+    for key, hi in (("hue", 359), ("saturation", 100), ("brightness", 100)):
+        if isinstance(src.get(key), (int, float)):
+            rings.setdefault(key, max(0, min(hi, int(src[key]))))
+    return True
+
+
+def _migrate_x20_power():
+    """Copy X20 Power's settings (per-game TDP and the rest) on the first start under the new name."""
+    if os.path.exists(SETTINGS) or not os.path.exists(OLD_SETTINGS):
+        return False
+    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+    shutil.copy2(OLD_SETTINGS, SETTINGS)
+    return True
+
+
 class Plugin:
     game_id = "default"
     game_name = ""
     applied = None
     ac_task = None
+    light_task = None
 
     # ----- state for the panel -----
 
@@ -217,7 +385,14 @@ class Plugin:
         source = _source()
         tdp, own = _tdp_for(settings, self.game_id, source)
         spl_lo, spl_hi = _range(SPL)
+        rings, xbox = _lights(settings)
         return {
+            "lights": {
+                "rings": rings,
+                "xbox_light": xbox,
+                "rings_present": os.path.isdir(LEDS),
+                "pad_present": _pad_node() is not None,
+            },
             "charge_limit": settings.get("charge_limit"),
             "travel_mode": travel,
             "debugfs": os.path.isdir(DBG),
@@ -306,13 +481,55 @@ class Plugin:
         await self._apply_tdp(force=True)
         return await self.get_state()
 
+    # ----- lights -----
+
+    async def _apply_lights(self, why):
+        rings, xbox = _lights(_load())
+        loop = asyncio.get_running_loop()
+        async with _light_lock:
+            try:
+                got_rings = await loop.run_in_executor(None, _apply_rings, rings)
+                got_pad = await loop.run_in_executor(None, _apply_xbox, xbox)
+            except OSError as e:
+                decky.logger.error(f"lights ({why}) failed: {e}")
+                return
+        ring_text = (f"rgb{_ring_rgb(rings)} at {rings['brightness']}%" if rings["enabled"] else "off") \
+            if got_rings else "device missing"
+        xbox_text = (f"level {xbox['level']}{' breathing' if xbox['breathe'] else ''}" if xbox["enabled"] else "off") \
+            if got_pad else "controller missing"
+        decky.logger.info(f"lights ({why}): rings {ring_text}, Xbox button {xbox_text}")
+
+    def _schedule_lights(self, why, delay=WAKE_SETTLE):
+        """Re-send the lights after the controller has settled; a newer request replaces a pending one."""
+        if Plugin.light_task and not Plugin.light_task.done():
+            Plugin.light_task.cancel()
+
+        async def later():
+            await asyncio.sleep(delay)
+            await self._apply_lights(why)
+        Plugin.light_task = asyncio.get_running_loop().create_task(later())
+
+    async def set_lights(self, change):
+        clean = _clean_lights(change)
+
+        def merge(settings):
+            for key, values in clean.items():
+                settings.setdefault(key, {}).update(values)
+        await _modify(merge)
+        await self._apply_lights("panel")
+        return await self.get_state()
+
     async def resume(self):
         await self.reapply()
         await self._apply_tdp(force=True)
+        self._schedule_lights("wake, from Steam")
         return await self.get_state()
 
-    async def _watch_ac(self):
+    async def _watch(self):
+        """Every 2 s: follow AC/battery for TDP, and re-send the lights after a wake or a new controller probe."""
         last = _source()
+        asleep = _asleep_seconds()
+        pad = _pad_instance()
         while True:
             await asyncio.sleep(2)
             try:
@@ -321,12 +538,28 @@ class Plugin:
                     last = current
                     decky.logger.info(f"power source -> {current}")
                     await self._apply_tdp()
+                now_asleep = _asleep_seconds()
+                if now_asleep - asleep > 5:
+                    decky.logger.info(f"woke after {now_asleep - asleep:.0f} s asleep")
+                    self._schedule_lights("wake")
+                asleep = now_asleep
+                now_pad = _pad_instance()
+                if now_pad != pad:
+                    pad = now_pad
+                    if now_pad:
+                        decky.logger.info("controller probed again")
+                        self._schedule_lights("controller probed")
             except Exception as e:
-                decky.logger.error(f"AC watch: {e}")
+                decky.logger.error(f"watch: {e}")
 
     # ----- lifecycle -----
 
     async def _main(self):
+        try:
+            if _migrate_x20_power():
+                decky.logger.info(f"copied X20 Power settings from {OLD_SETTINGS}")
+        except Exception as e:
+            decky.logger.error(f"X20 Power settings copy failed: {e}")
         try:
             async with _settings_lock:
                 settings = _load()
@@ -334,8 +567,12 @@ class Plugin:
                     count = _import_simpledeckytdp(settings)
                     _save(settings)
                     decky.logger.info(f"imported {count} SimpleDeckyTDP TDP values")
+                if not settings.get("huesync_imported"):
+                    if _import_huesync(settings):
+                        decky.logger.info(f"imported HueSync ring setting: {settings.get('rings')}")
+                    _save(settings)
         except Exception as e:
-            decky.logger.error(f"SimpleDeckyTDP import failed: {e}")
+            decky.logger.error(f"settings import failed: {e}")
         for _ in range(30):
             if os.path.isdir(DBG):
                 break
@@ -348,8 +585,13 @@ class Plugin:
             await self._apply_tdp(force=True)
         except Exception as e:
             decky.logger.error(f"TDP at start failed: {e}")
-        Plugin.ac_task = asyncio.get_event_loop().create_task(self._watch_ac())
+        try:
+            await self._apply_lights("start")
+        except Exception as e:
+            decky.logger.error(f"lights at start failed: {e}")
+        Plugin.ac_task = asyncio.get_event_loop().create_task(self._watch())
 
     async def _unload(self):
-        if Plugin.ac_task:
-            Plugin.ac_task.cancel()
+        for task in (Plugin.ac_task, Plugin.light_task):
+            if task:
+                task.cancel()

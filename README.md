@@ -1,10 +1,13 @@
-# X20 Power
+# X20 Control Center
 
-A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the **ASUS ROG Xbox Ally X20** (board RC74XA) on Linux. It adds three things to the Quick Access menu:
+A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the **ASUS ROG Xbox Ally X20** (board RC74XA) on Linux. It adds these to the Quick Access menu:
 
 - **TDP per game.** Separate values on battery and on the charger, applied when the running game changes, when you plug in or unplug, and after sleep.
 - **Charge limit.** 80% or off. That is all the X20 firmware supports (see below).
 - **Travel Mode.** Armoury Crate's 65 W charging cap, toggled from Linux.
+- **Lights.** The stick rings (colour and brightness) and the green Xbox button light (on/off, three brightness levels, breathing).
+
+Up to version 0.2.x it was called **X20 Power**. See [Upgrading from X20 Power](#upgrading-from-x20-power).
 
 It was written for one device and tested on that device only:
 - CachyOS (handheld edition) with the `linux-ogc` 7.3.4 kernel
@@ -19,6 +22,7 @@ Use at your own risk.
 |---|---|
 | Charge limit on/off | By charging behaviour: holds at 80%, also overnight on the charger, and resumes charging when switched off. Holding after a reboot isn't confirmed yet. |
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
+| Lights | Not verified on the device yet. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -37,7 +41,7 @@ All of this was tested by watching `charge_now` and `current_now`, not by readin
 | `0xDF` then `0x5F` (flag, then plain 95) | stays at 80%, also after unplugging and replugging |
 | `0x64` (100) | limit off, charging resumes within seconds |
 
-So the EC ignores the number and only does **80% or no limit**, which matches Armoury Crate SE offering only an 80% option on this model. X20 Power sends `0xD0` then `0x50` for "on" and `0x64` for "off". With the value at 80, the firmware's `_BST` reports the hold properly ("Not charging").
+So the EC ignores the number and only does **80% or no limit**, which matches Armoury Crate SE offering only an 80% option on this model. The plugin sends `0xD0` then `0x50` for "on" and `0x64` for "off". With the value at 80, the firmware's `_BST` reports the hold properly ("Not charging").
 
 ## Travel Mode
 
@@ -45,7 +49,7 @@ Travel Mode is WMI device `0x00090034`:
 - `DEVS` writes EC bit `TRED` (ERAM offset 0xA1, bit 2).
 - `DSTS` reads `TRSA` (0xA1, bit 6).
 
-It was found by reading every side-effect-free WMI getter in Windows while toggling Travel Mode on, off and on again in Armoury Crate (see [docs/travel-mode-reads.txt](docs/travel-mode-reads.txt)). The setting persists across reboots. From Linux, the status follows the toggle, and the toggle has a real effect. Some X20s, this one included, don't charge from some 100 W chargers: the console connects and disconnects the charger about once a second, and vibrates each time. On this X20, with such a charger behind the dock, switching Travel Mode on from X20 Power stops the loop. The 65 W cap itself hasn't been measured.
+It was found by reading every side-effect-free WMI getter in Windows while toggling Travel Mode on, off and on again in Armoury Crate (see [docs/travel-mode-reads.txt](docs/travel-mode-reads.txt)). The setting persists across reboots. From Linux, the status follows the toggle, and the toggle has a real effect. Some X20s, this one included, don't charge from some 100 W chargers: the console connects and disconnects the charger about once a second, and vibrates each time. On this X20, with such a charger behind the dock, switching Travel Mode on from the plugin stops the loop. The 65 W cap itself hasn't been measured.
 
 ## TDP
 
@@ -63,40 +67,64 @@ The slider covers the SPL range. The platform profile follows the TDP: `quiet` b
 - Games without their own value use the default.
 - With no value set, the default is 15 W on battery and the maximum on the charger.
 
-On first start, X20 Power imports the per-game battery TDP values from SimpleDeckyTDP's settings, if they're there. It also imports SimpleDeckyTDP's charger values, unless its "max TDP on AC" option was on: in that case SimpleDeckyTDP never applied them. Uninstall SimpleDeckyTDP afterwards, or the two will fight over TDP.
+On first start, the plugin imports the per-game battery TDP values from SimpleDeckyTDP's settings, if they're there. It also imports SimpleDeckyTDP's charger values, unless its "max TDP on AC" option was on: in that case SimpleDeckyTDP never applied them. Uninstall SimpleDeckyTDP afterwards, or the two will fight over TDP.
+
+## Lights
+
+**Stick rings.** The kernel's `hid-asus-ally` driver exposes them as the LED device `/sys/class/leds/ally:rgb:joystick_rings`: four zones, each a packed `0xRRGGBB` value in `multi_intensity`, scaled by `brightness` (0–255). The plugin sets one colour (hue and saturation) for all four zones, plus a brightness. Turning the rings off sets the brightness to 0.
+
+**Xbox button light.** It's green only, and no kernel driver exposes it. Its commands were captured from Armoury Crate 3.1.5 on an X20 by the [ally-x20-steamos](https://github.com/cchulo/ally-x20-steamos/blob/main/docs/xbox-led-capture.md) project. They go to the controller interface (`0b05:1b4c`) whose report descriptor declares report ID `0x5a`:
+
+| Setting | Report | Bytes (64-byte report, rest zero) |
+|---|---|---|
+| On/off | feature | `5a d1 09 01 <mask>`. The LED power mask: boot `0x01`, awake `0x02`, sleep `0x04`, shutdown `0x08`, Xbox button `0x10` |
+| Breathing | feature | `5a d1 21 02 <0 or 1> 08` |
+| Brightness 0–3 | output | `5d d1 20 01 <level>` |
+
+`hid-asus-ally` writes the mask when it probes the controller, without the Xbox bit, and the controller comes back from sleep with the light dark. So the plugin sends the lights again at start, a few seconds after every wake, and whenever the controller is probed again. It keeps the driver's own mask bits, including `sleep_animation`. These reports are volatile: nothing is written to the controller's flash.
+
+On first start the plugin imports the stick-ring colour, brightness and on/off state from [HueSync](https://github.com/honjow/HueSync)'s default profile, if HueSync's settings are there. Uninstall HueSync afterwards, or the two will fight over the rings.
 
 ## Requirements
 
 - A kernel with `asus-armoury` (`/sys/class/firmware-attributes/asus-armoury/`).
 - `asus-nb-wmi` with debugfs (`CONFIG_DEBUG_FS=y`; `/sys/kernel/debug/asus-nb-wmi/` must exist). The plugin runs as root (`"flags": ["root"]`).
 - Decky Loader 3.x.
+- For the lights, `hid-asus-ally` (OGC kernel, or upstream once it lands there).
 
 ## Install
 
-X20 Power isn't in the Decky store, so it installs through Decky's developer settings:
+X20 Control Center isn't in the Decky store, so it installs through Decky's developer settings:
 
 1. In Decky, turn on **Settings → General → Developer mode**.
 2. In **Settings → Developer**, either:
-   - use **Install Plugin from URL** with `https://github.com/kdryja/x20-power/releases/latest/download/x20-power.zip`, or
-   - download `x20-power.zip` from [Releases](https://github.com/kdryja/x20-power/releases) and use **Install Plugin from ZIP File**.
+   - use **Install Plugin from URL** with `https://github.com/kdryja/x20-control-center/releases/latest/download/x20-control-center.zip`, or
+   - download `x20-control-center.zip` from [Releases](https://github.com/kdryja/x20-control-center/releases) and use **Install Plugin from ZIP File**.
 
 Decky warns that it hasn't reviewed third-party plugins. To update, install the newer ZIP the same way; your settings are kept. To uninstall, use Decky's plugin settings.
 
 From a clone instead:
 
 ```bash
-git clone https://github.com/kdryja/x20-power.git
-cd x20-power
+git clone https://github.com/kdryja/x20-control-center.git
+cd x20-control-center
 sudo ./install.sh
 ```
 
-`install.sh` copies the plugin to `~/homebrew/plugins/x20-power` and restarts Decky. That's the same folder the ZIP installs to, so you can switch between the two.
+`install.sh` copies the plugin to `~/homebrew/plugins/x20-control-center` and restarts Decky. That's the same folder the ZIP installs to, so you can switch between the two.
+
+### Upgrading from X20 Power
+
+X20 Control Center installs to a new folder, `x20-control-center`, so Decky treats it as a new plugin. On its first start it copies X20 Power's settings (per-game TDP, charge limit) from `~/homebrew/settings/x20-power/`.
+
+- With `install.sh`, the old `~/homebrew/plugins/x20-power` folder is removed for you. Its settings folder stays as a backup.
+- With a ZIP or URL install, uninstall X20 Power in Decky afterwards. Until you do, both plugins set TDP and the charge limit.
 
 ## Notes for hacking on it
 
 - The frontend (`dist/index.js`) is hand-written, so there's no Node build step. It uses the globals Decky provides (`window.SP_REACT`, `window.DFL`) and the loader API connection used by `@decky/api`. `package.json` must keep `"type": "module"`. Without it, Decky loads the file as a legacy script and fails with "Unexpected token export".
 - `tools/cdp_compile.py` syntax-checks `dist/index.js` in Steam's own JS engine. It compiles but doesn't run the file, through the CEF debug port Decky enables. Run it on the device: `python3 tools/cdp_compile.py dist/index.js`.
-- `python3 tools/build_zip.py` builds the Decky ZIP into `build/`. The [Build workflow](.github/workflows/build.yml) runs it on every push and pull request, after checking that `main.py` compiles and `dist/index.js` parses. The ZIP is kept as a workflow artifact.
+- `python3 tools/build_zip.py` builds the Decky ZIP (`x20-control-center.zip`) into `build/`. The [Build workflow](.github/workflows/build.yml) runs it on every push and pull request, after checking that `main.py` compiles and `dist/index.js` parses. The ZIP is kept as a workflow artifact.
 - To release, bump `version` in `package.json`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The workflow publishes a release with the ZIP and its SHA-256, and refuses a tag that doesn't match `package.json`.
 - `tools/x20-wmi-read.ps1` is the read-only Windows script used to find Travel Mode. Run it in an elevated PowerShell.
 - The debugfs interface is meant for debugging, not as a stable API. The proper fix is for the kernel's `asus-wmi` driver to learn the X20's charge-limit sequence.

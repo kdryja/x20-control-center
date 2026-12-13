@@ -1,5 +1,5 @@
 {
-  "name": "X20 Power",
+  "name": "X20 Control Center",
   "author": "kdryja",
   "flags": [
     "root"
@@ -9,9 +9,10 @@
     "tags": [
       "root",
       "battery",
-      "tdp"
+      "tdp",
+      "rgb"
     ],
-    "description": "Charge limit (80% or full), Travel Mode and per-game TDP for the ROG Xbox Ally X20",
+    "description": "Charge limit (80% or full), Travel Mode, per-game TDP and the stick-ring and Xbox button lights for the ROG Xbox Ally X20",
     "image": ""
   }
 }

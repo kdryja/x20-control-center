@@ -1,10 +1,10 @@
-// X20 Power — hand-written Decky frontend (no build step).
+// X20 Control Center (was X20 Power) — hand-written Decky frontend (no build step).
 // Uses the globals Decky Loader provides: window.SP_REACT, window.DFL and the loader API.
-const manifest = { name: "X20 Power" };
+const manifest = { name: "X20 Control Center" };
 const API_VERSION = 2;
 const internalAPIConnection = window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
 if (!internalAPIConnection) {
-    throw new Error("[X20 Power] Decky loader API not initialised");
+    throw new Error("[X20 Control Center] Decky loader API not initialised");
 }
 let api;
 try {
@@ -25,6 +25,7 @@ const setTravelMode = callable("set_travel_mode");
 const setGame = callable("set_game");
 const setTdp = callable("set_tdp");
 const resume = callable("resume");
+const setLights = callable("set_lights");
 
 function currentGame() {
     const app = DFL.Router && DFL.Router.MainRunningApp;
@@ -55,25 +56,74 @@ function limitsLine(t) {
     return `SPL ${l.ppt_pl1_spl} / SPPT ${l.ppt_pl2_sppt} / FPPT ${l.ppt_pl3_fppt} W · ${t.platform_profile}${apu}`;
 }
 
+function hsvColor(hue, saturation) {
+    const s = saturation / 100;
+    const f = (n) => {
+        const k = (n + hue / 60) % 6;
+        return Math.round(255 * (1 - s * Math.max(0, Math.min(k, 4 - k, 1))));
+    };
+    return `rgb(${f(5)}, ${f(3)}, ${f(1)})`;
+}
+
+function swatch(color) {
+    return h("span", {
+        style: {
+            display: "inline-block", width: "0.9em", height: "0.9em", borderRadius: "50%",
+            background: color, verticalAlign: "middle", marginRight: "0.4em",
+            border: "1px solid rgba(255, 255, 255, 0.4)",
+        },
+    });
+}
+
+// A slider whose saves are debounced. It holds the position you chose until the save for your
+// latest move lands, so a save finishing mid-adjustment can't snap it back (fixed in 0.2.1).
+// `gen` is shared by every control: it changes on every move and every save, and a status poll
+// or a save that was in flight across such a change doesn't overwrite newer state.
+function useDraftSlider(send, gen, setSt, setErr, refresh) {
+    const [draft, setDraft] = React.useState(null);
+    const timer = React.useRef(null);
+    const moves = React.useRef(0);
+    React.useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+    const onChange = (value) => {
+        const move = ++moves.current;
+        gen.current++;
+        setDraft(value);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(async () => {
+            timer.current = null;
+            const started = ++gen.current;
+            let next = null;
+            let error = null;
+            try {
+                next = await send(value);
+            } catch (e) {
+                error = String(e);
+            }
+            const untouched = gen.current === started;
+            gen.current++;
+            if (move !== moves.current) return;  // moved on meanwhile; the newer save takes over
+            if (next && untouched) setSt(next);
+            else if (next) refresh();             // something else changed meanwhile; fetch fresh state
+            setErr(error);
+            setDraft(null);
+        }, 400);
+    };
+    return [draft, onChange];
+}
+
+const sendLights = (group, key) => (value) => setLights({ [group]: { [key]: value } });
+
 function Content() {
     const [st, setSt] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
     const [err, setErr] = React.useState(null);
-    const [tdpDraft, setTdpDraft] = React.useState(null);
-    const tdpTimer = React.useRef(null);
-    // Every slider move bumps tdpMove; every move and every finished save bumps tdpGen.
-    // A save lets go of the slider only if no newer move came in while it ran, and a
-    // poll that was in flight across a move or a save is dropped (the next one catches
-    // up). Without this, a save finishing mid-adjustment snapped the slider back to
-    // the value it had just saved.
-    const tdpMove = React.useRef(0);
-    const tdpGen = React.useRef(0);
+    const gen = React.useRef(0);
 
     const refresh = async () => {
-        const gen = tdpGen.current;
+        const started = gen.current;
         try {
             const next = await getState();
-            if (gen !== tdpGen.current) return;
+            if (started !== gen.current) return;  // something changed meanwhile; the next poll catches up
             setSt(next);
             setErr(null);
         } catch (e) {
@@ -84,16 +134,16 @@ function Content() {
     React.useEffect(() => {
         refresh();
         const t = setInterval(refresh, 3000);
-        return () => {
-            clearInterval(t);
-            if (tdpTimer.current) clearTimeout(tdpTimer.current);
-        };
+        return () => clearInterval(t);
     }, []);
 
     const run = (fn) => async (value) => {
+        gen.current++;
         setBusy(true);
         try {
-            setSt(await fn(value));
+            const next = await fn(value);
+            gen.current++;
+            setSt(next);
             setErr(null);
         } catch (e) {
             setErr(String(e));
@@ -102,27 +152,12 @@ function Content() {
         }
     };
 
-    const onTdp = (value) => {
-        const move = ++tdpMove.current;
-        tdpGen.current++;
-        setTdpDraft(value);
-        if (tdpTimer.current) clearTimeout(tdpTimer.current);
-        tdpTimer.current = setTimeout(async () => {
-            tdpTimer.current = null;
-            let next = null;
-            let error = null;
-            try {
-                next = await setTdp(value);
-            } catch (e) {
-                error = String(e);
-            }
-            tdpGen.current++;
-            if (move !== tdpMove.current) return;  // moved on meanwhile; the newer save takes over
-            if (next) setSt(next);
-            setErr(error);
-            setTdpDraft(null);
-        }, 400);
-    };
+    const slider = (send) => useDraftSlider(send, gen, setSt, setErr, refresh);
+    const [tdpDraft, onTdp] = slider(setTdp);
+    const [hueDraft, onHue] = slider(sendLights("rings", "hue"));
+    const [satDraft, onSat] = slider(sendLights("rings", "saturation"));
+    const [ringDraft, onRingBrightness] = slider(sendLights("rings", "brightness"));
+    const [levelDraft, onLevel] = slider(sendLights("xbox_light", "level"));
 
     let desc = "Holds the battery at 80%. The X20 firmware only supports 80% or full.";
     if (st && st.charge_limit === null) desc += " Not set from here yet.";
@@ -147,6 +182,68 @@ function Content() {
                 h(DFL.Field, { label: "Limits now", focusable: true }, limitsLine(t))))
         : null;
 
+    const lt = st && st.lights;
+    let lightsSection = null;
+    if (lt) {
+        const rings = lt.rings;
+        const xbox = lt.xbox_light;
+        const hue = hueDraft ?? rings.hue;
+        const sat = satDraft ?? rings.saturation;
+        const ringRows = rings.enabled && lt.rings_present ? [
+            h(DFL.PanelSectionRow, { key: "hue" },
+                h(DFL.SliderField, {
+                    label: "Colour",
+                    description: h("span", null, swatch(hsvColor(hue, sat)), `Hue ${hue}°`),
+                    value: hue, min: 0, max: 359, step: 1,
+                    onChange: onHue,
+                })),
+            h(DFL.PanelSectionRow, { key: "sat" },
+                h(DFL.SliderField, {
+                    label: "Saturation", value: sat, min: 0, max: 100, step: 1,
+                    showValue: true, valueSuffix: "%", onChange: onSat,
+                })),
+            h(DFL.PanelSectionRow, { key: "bright" },
+                h(DFL.SliderField, {
+                    label: "Ring brightness", value: ringDraft ?? rings.brightness, min: 0, max: 100, step: 1,
+                    showValue: true, valueSuffix: "%", onChange: onRingBrightness,
+                })),
+        ] : [];
+        const xboxRows = xbox.enabled && lt.pad_present ? [
+            h(DFL.PanelSectionRow, { key: "level" },
+                h(DFL.SliderField, {
+                    label: "Button brightness", value: levelDraft ?? xbox.level, min: 1, max: 3, step: 1,
+                    notchCount: 3, notchLabels: [
+                        { notchIndex: 0, label: "Low", value: 1 },
+                        { notchIndex: 1, label: "Medium", value: 2 },
+                        { notchIndex: 2, label: "High", value: 3 },
+                    ],
+                    notchTicksVisible: true, onChange: onLevel,
+                })),
+            h(DFL.PanelSectionRow, { key: "breathe" },
+                h(DFL.ToggleField, {
+                    label: "Breathing", checked: !!xbox.breathe, disabled: busy,
+                    onChange: run((v) => setLights({ xbox_light: { breathe: v } })),
+                })),
+        ] : [];
+        lightsSection = h(DFL.PanelSection, { title: "Lights" },
+            h(DFL.PanelSectionRow, null,
+                h(DFL.ToggleField, {
+                    label: "Stick rings",
+                    description: lt.rings_present ? null : "The ring LED device (ally:rgb:joystick_rings) isn't there.",
+                    checked: !!rings.enabled, disabled: busy || !lt.rings_present,
+                    onChange: run((v) => setLights({ rings: { enabled: v } })),
+                })),
+            ...ringRows,
+            h(DFL.PanelSectionRow, null,
+                h(DFL.ToggleField, {
+                    label: "Xbox button light",
+                    description: lt.pad_present ? "Green only, like on Windows." : "The controller's HID interface isn't there.",
+                    checked: !!xbox.enabled, disabled: busy || !lt.pad_present,
+                    onChange: run((v) => setLights({ xbox_light: { enabled: v } })),
+                })),
+            ...xboxRows);
+    }
+
     return h(React.Fragment, null,
         tdpSection,
         h(DFL.PanelSection, { title: "Battery" },
@@ -169,14 +266,17 @@ function Content() {
                     onChange: run(setTravelMode),
                 })),
             h(DFL.PanelSectionRow, null,
-                h(DFL.Field, { label: "Now", focusable: true }, statusLine(st))),
-            err ? h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "Error" }, err)) : null)
+                h(DFL.Field, { label: "Now", focusable: true }, statusLine(st)))),
+        lightsSection,
+        err ? h(DFL.PanelSection, { title: "Error" },
+            h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "Error" }, err))) : null
     );
 }
 
 function Icon() {
+    // Material "tune" icon
     return h("svg", { viewBox: "0 0 24 24", width: "1em", height: "1em", fill: "currentColor" },
-        h("path", { d: "M15 3h-2V1h-2v2H9a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 17H9V9h6v11z" }));
+        h("path", { d: "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z" }));
 }
 
 var index = definePlugin(() => {
@@ -186,7 +286,7 @@ var index = definePlugin(() => {
         const g = currentGame();
         if (!force && lastGame === g.id) return;
         lastGame = g.id;
-        setGame(g.id, g.name).catch((e) => console.error("[X20 Power] set_game failed", e));
+        setGame(g.id, g.name).catch((e) => console.error("[X20 Control Center] set_game failed", e));
     };
     syncGame(true);
     const gameTimer = setInterval(() => syncGame(false), 2000);
@@ -194,15 +294,15 @@ var index = definePlugin(() => {
     let resumeReg = null;
     try {
         resumeReg = window.SteamClient?.System?.RegisterForOnResumeFromSuspend?.(() => {
-            resume().catch((e) => console.error("[X20 Power] resume failed", e));
+            resume().catch((e) => console.error("[X20 Control Center] resume failed", e));
         });
     } catch (e) {
-        console.error("[X20 Power] resume hook failed", e);
+        console.error("[X20 Control Center] resume hook failed", e);
     }
 
     return {
-        name: "X20 Power",
-        titleView: h("div", { className: DFL.staticClasses?.Title }, "X20 Power"),
+        name: "X20 Control Center",
+        titleView: h("div", { className: DFL.staticClasses?.Title }, "X20 Control Center"),
         content: h(Content, null),
         icon: h(Icon, null),
         onDismount() {
