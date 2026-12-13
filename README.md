@@ -22,7 +22,7 @@ Use at your own risk.
 |---|---|
 | Charge limit on/off | By charging behaviour: holds at 80%, also overnight on the charger, and resumes charging when switched off. Holding after a reboot isn't confirmed yet. |
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
-| Lights | Not verified on the device yet. |
+| Lights | By eye: both stick rings follow the colour and brightness sliders, and the Xbox button turns on and off with the rings staying lit. The light coming back after sleep isn't confirmed yet. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -71,7 +71,9 @@ On first start, the plugin imports the per-game battery TDP values from SimpleDe
 
 ## Lights
 
-**Stick rings.** The kernel's `hid-asus-ally` driver exposes them as the LED device `/sys/class/leds/ally:rgb:joystick_rings`: four zones, each a packed `0xRRGGBB` value in `multi_intensity`, scaled by `brightness` (0–255). The plugin sets one colour (hue and saturation) for all four zones, plus a brightness. Turning the rings off sets the brightness to 0.
+**Stick rings.** The plugin sets one colour (hue and saturation) for both rings, plus a brightness, using the controller's own Aura "static" effect, as Armoury Crate, g-helper and hhd do: feature report `5a b3 00 00 R G B 00 00` (zone 0 = both rings, effect 0 = static, colour already scaled by brightness), then `5a b5` to set it. At start and after a wake it also sends `5a b4` (apply). It skips that on slider moves, because apply may write to the controller's flash. Turning the rings off sends black.
+
+It doesn't use the kernel's LED device (`/sys/class/leds/ally:rgb:joystick_rings`). That device sets the colour with a per-zone report (`5a d1 08 0c` + 4 × RGB), which on the X20 lights only the left ring. ally-x20-steamos documents the same thing as the [Solid dropout](https://github.com/cchulo/ally-x20-steamos/blob/main/patches/kernel/README-hid.md#solid-dropout).
 
 **Xbox button light.** It's green only, and no kernel driver exposes it. Its commands were captured from Armoury Crate 3.1.5 on an X20 by the [ally-x20-steamos](https://github.com/cchulo/ally-x20-steamos/blob/main/docs/xbox-led-capture.md) project. They go to the controller interface (`0b05:1b4c`) whose report descriptor declares report ID `0x5a`:
 

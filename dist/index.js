@@ -189,7 +189,7 @@ function Content() {
         const xbox = lt.xbox_light;
         const hue = hueDraft ?? rings.hue;
         const sat = satDraft ?? rings.saturation;
-        const ringRows = rings.enabled && lt.rings_present ? [
+        const ringRows = rings.enabled && lt.pad_present ? [
             h(DFL.PanelSectionRow, { key: "hue" },
                 h(DFL.SliderField, {
                     label: "Colour",
@@ -229,8 +229,8 @@ function Content() {
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
                     label: "Stick rings",
-                    description: lt.rings_present ? null : "The ring LED device (ally:rgb:joystick_rings) isn't there.",
-                    checked: !!rings.enabled, disabled: busy || !lt.rings_present,
+                    description: lt.pad_present ? null : "The controller's HID interface isn't there.",
+                    checked: !!rings.enabled, disabled: busy || !lt.pad_present,
                     onChange: run((v) => setLights({ rings: { enabled: v } })),
                 })),
             ...ringRows,

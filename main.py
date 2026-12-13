@@ -14,8 +14,11 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   same way SimpleDeckyTDP does it: all three get the chosen value, clamped to
   each attribute's firmware range. Platform profile follows the TDP
   (quiet < 13 W, balanced < 20 W, performance otherwise).
-* Stick rings go through hid-asus-ally's LED device (ally:rgb:joystick_rings): four zones, each a
-  packed 0xRRGGBB intensity, scaled by brightness 0-255. One colour for all four zones here.
+* Stick rings use the controller's own Aura static effect, like Armoury Crate, g-helper and hhd:
+  feature 5a b3 00 00 R G B 00 00 (zone 0 = all, effect 0 = static, colour already scaled by
+  brightness), then 5a b5 (set), plus 5a b4 (apply) at start and after a wake. Not hid-asus-ally's
+  LED device: it sends a per-zone report (5a d1 08 0c ...) that on the X20 lights only the left
+  ring (the "Solid dropout" in ally-x20-steamos's patches/kernel/README-hid.md).
 * Xbox button light (green only). The reports were captured from Armoury Crate 3.1.5 on an X20
   (BIOS RC74XA.303) by the ally-x20-steamos project (docs/xbox-led-capture.md there), sent to the
   controller interface (0b05:1b4c) whose report descriptor declares report ID 0x5a:
@@ -27,6 +30,9 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   sleep_animation attribute is on) without the Xbox bit, and the controller comes back from sleep
   with the light dark. So the plugin re-sends the lights at start, after every wake and whenever
   the controller is probed again. These reports are volatile; nothing goes to the MCU's flash.
+  The power-mask write also blanks the stick rings (Armoury Crate re-sends the ring colour after
+  every on/off), so the rings are always sent after it, and a ring change doesn't touch the mask.
+  b4 (apply) may be a flash write, so a ring change from the panel sends only b3 and b5.
 """
 import asyncio
 import colorsys
@@ -276,15 +282,17 @@ def _ring_rgb(rings):
     return round(r * 255), round(g * 255), round(b * 255)
 
 
-def _apply_rings(rings):
-    """Returns False when the ring LED device is missing."""
-    if not os.path.isdir(LEDS):
+def _apply_rings(rings, apply=False):
+    """Aura static colour for both rings. Returns False when the controller is missing."""
+    node = _pad_node()
+    if not node:
         return False
-    r, g, b = _ring_rgb(rings)
-    packed = (r << 16) | (g << 8) | b
-    _write(f"{LEDS}/multi_intensity", " ".join([str(packed)] * 4))
-    # The multicolor class only sends a colour to the device on a brightness write.
-    _write(f"{LEDS}/brightness", round(rings["brightness"] * 255 / 100) if rings["enabled"] else 0)
+    scale = rings["brightness"] / 100 if rings["enabled"] else 0
+    r, g, b = (round(c * scale) for c in _ring_rgb(rings))
+    _send(node, "feature", 0x5A, 0xB3, 0x00, 0x00, r, g, b, 0x00, 0x00)
+    _send(node, "feature", 0x5A, 0xB5)
+    if apply:
+        _send(node, "feature", 0x5A, 0xB4)
     return True
 
 
@@ -390,7 +398,6 @@ class Plugin:
             "lights": {
                 "rings": rings,
                 "xbox_light": xbox,
-                "rings_present": os.path.isdir(LEDS),
                 "pad_present": _pad_node() is not None,
             },
             "charge_limit": settings.get("charge_limit"),
@@ -483,21 +490,29 @@ class Plugin:
 
     # ----- lights -----
 
-    async def _apply_lights(self, why):
+    async def _apply_lights(self, why, xbox_too=True):
+        """Send the lights. xbox_too=False sends only the rings (a ring change from the panel)."""
         rings, xbox = _lights(_load())
         loop = asyncio.get_running_loop()
+        got_pad = None
         async with _light_lock:
             try:
-                got_rings = await loop.run_in_executor(None, _apply_rings, rings)
-                got_pad = await loop.run_in_executor(None, _apply_xbox, xbox)
+                if xbox_too:
+                    # The mask write blanks the rings, so it goes first and the rings follow.
+                    got_pad = await loop.run_in_executor(None, _apply_xbox, xbox)
+                    await asyncio.sleep(0.1)
+                got_rings = await loop.run_in_executor(None, _apply_rings, rings, xbox_too)
             except OSError as e:
                 decky.logger.error(f"lights ({why}) failed: {e}")
                 return
         ring_text = (f"rgb{_ring_rgb(rings)} at {rings['brightness']}%" if rings["enabled"] else "off") \
-            if got_rings else "device missing"
-        xbox_text = (f"level {xbox['level']}{' breathing' if xbox['breathe'] else ''}" if xbox["enabled"] else "off") \
-            if got_pad else "controller missing"
-        decky.logger.info(f"lights ({why}): rings {ring_text}, Xbox button {xbox_text}")
+            if got_rings else "controller missing"
+        text = f"lights ({why}): rings {ring_text}"
+        if xbox_too:
+            xbox_text = (f"level {xbox['level']}{' breathing' if xbox['breathe'] else ''}" if xbox["enabled"] else "off") \
+                if got_pad else "controller missing"
+            text += f", Xbox button {xbox_text}"
+        decky.logger.info(text)
 
     def _schedule_lights(self, why, delay=WAKE_SETTLE):
         """Re-send the lights after the controller has settled; a newer request replaces a pending one."""
@@ -516,7 +531,7 @@ class Plugin:
             for key, values in clean.items():
                 settings.setdefault(key, {}).update(values)
         await _modify(merge)
-        await self._apply_lights("panel")
+        await self._apply_lights("panel", xbox_too="xbox_light" in clean)
         return await self.get_state()
 
     async def resume(self):
