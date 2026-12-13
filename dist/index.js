@@ -277,7 +277,14 @@ function Content() {
                     checked: !!xbox.enabled, disabled: busy || !lt.pad_present,
                     onChange: run((v) => setLights({ xbox_light: { enabled: v } })),
                 })),
-            ...xboxRows);
+            ...xboxRows,
+            h(DFL.PanelSectionRow, null,
+                h(DFL.ToggleField, {
+                    label: "Lights while asleep",
+                    description: "Pulses the lights while the X20 sleeps on the charger, like Armoury Crate's Sleep lighting option.",
+                    checked: !!(lt.led_power && lt.led_power.sleep), disabled: busy || !lt.pad_present,
+                    onChange: run((v) => setLights({ led_power: { sleep: v } })),
+                })));
     }
 
     return h(React.Fragment, null,

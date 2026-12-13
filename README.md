@@ -5,7 +5,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for t
 - **TDP per game.** Separate values on battery and on the charger, applied when the running game changes, when you plug in or unplug, and after sleep.
 - **Charge limit.** 80% or off. That is all the X20 firmware supports (see below).
 - **Travel Mode.** Armoury Crate's 65 W charging cap, toggled from Linux.
-- **Lights.** The stick rings (static colour, breathing, strobe, colour cycle or rainbow, with brightness and speed) and the green Xbox button light (on/off, three brightness levels, breathing).
+- **Lights.** The stick rings (static colour, breathing, strobe, colour cycle or rainbow, with brightness and speed) and the green Xbox button light (on/off, three brightness levels, breathing), plus Armoury Crate's "Sleep" lighting option (the lights pulse while the X20 sleeps on the charger).
 
 Up to version 0.2.x it was called **X20 Power**. See [Upgrading from X20 Power](#upgrading-from-x20-power).
 
@@ -22,7 +22,7 @@ Use at your own risk.
 |---|---|
 | Charge limit on/off | By charging behaviour: holds at 80%, also overnight on the charger, and resumes charging when switched off. Holding after a reboot isn't confirmed yet. |
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
-| Lights | By eye: both stick rings follow the colour and brightness sliders, the ring effects work, and the Xbox button turns on and off with the rings staying lit. The lights coming back after sleep isn't confirmed yet. |
+| Lights | By eye: both stick rings follow the colour and brightness sliders, the ring effects work, and the Xbox button turns on and off with the rings staying lit. Lights while asleep: the rings pulse in sleep on the charger with it on and stay dark with it off, and they come back after a wake, short naps included. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -84,6 +84,8 @@ It doesn't use the kernel's LED device (`/sys/class/leds/ally:rgb:joystick_rings
 | On/off | feature | `5a d1 09 01 <mask>`. The LED power mask: boot `0x01`, awake `0x02`, sleep `0x04`, shutdown `0x08`, Xbox button `0x10` |
 | Breathing | feature | `5a d1 21 02 <0 or 1> 08` |
 | Brightness 0–3 | output | `5d d1 20 01 <level>` |
+
+**Lights while asleep** is the mask's sleep bit (`0x04`), which is Armoury Crate's lighting option "Sleep" ("available when the computer is plugged in"): with it on, the lights pulse while the X20 sleeps on the charger. `hid-asus-ally` keeps its own copy of that bit as the `sleep_animation` attribute of the ring LED device and writes it when it probes the controller, so the plugin keeps the attribute in sync as well.
 
 `hid-asus-ally` writes the mask when it probes the controller, without the Xbox bit, and the controller comes back from sleep with the light dark. So the plugin sends the lights again at start, a few seconds after every wake, and whenever the controller is probed again. It keeps the driver's own mask bits, including `sleep_animation`. These reports are volatile: nothing is written to the controller's flash.
 

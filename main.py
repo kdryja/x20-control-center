@@ -30,6 +30,10 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   sleep_animation attribute is on) without the Xbox bit, and the controller comes back from sleep
   with the light dark. So the plugin re-sends the lights at start, after every wake and whenever
   the controller is probed again. These reports are volatile; nothing goes to the MCU's flash.
+* Lights while asleep is the mask's sleep bit (0x04), Armoury Crate's lighting "Sleep" option
+  ("available when the computer is plugged in"): the lights pulse while the X20 sleeps on the
+  charger. hid-asus-ally keeps its own copy as the sleep_animation attribute and writes it at
+  probe, so the plugin keeps that attribute in sync too.
   The power-mask write also blanks the stick rings (Armoury Crate re-sends the ring colour after
   every on/off), so the rings are always sent after it, and a ring change doesn't touch the mask.
   b4 (apply) may be a flash write, so a ring change from the panel sends only b3 and b5, plus b4
@@ -79,6 +83,7 @@ RING_EFFECTS = {"static": 0x00, "breathe": 0x01, "cycle": 0x02, "rainbow": 0x03,
 RING_SPEEDS = {"slow": 0xE1, "medium": 0xEB, "fast": 0xF5}
 _ring_sent = {"level": None, "effect": None}   # what the controller last got; None = resend
 XBOX_DEFAULTS = {"enabled": False, "level": 3, "breathe": False}
+POWER_DEFAULTS = {"sleep": False}
 WAKE_SETTLE = 3   # seconds between a wake (or a new controller) and re-sending the lights
 
 _wmi_lock = asyncio.Lock()        # debugfs dev_id/ctrl_param are shared state
@@ -254,7 +259,8 @@ def _import_simpledeckytdp(settings):
 def _lights(settings):
     rings = {**RING_DEFAULTS, **(settings.get("rings") or {})}
     xbox = {**XBOX_DEFAULTS, **(settings.get("xbox_light") or {})}
-    return rings, xbox
+    power = {**POWER_DEFAULTS, **(settings.get("led_power") or {})}
+    return rings, xbox, power
 
 
 def _clean_lights(change):
@@ -290,6 +296,9 @@ def _clean_lights(change):
         xbox["breathe"] = bool(x["breathe"])
     if xbox:
         out["xbox_light"] = xbox
+    pw = (change or {}).get("led_power") or {}
+    if "sleep" in pw:
+        out["led_power"] = {"sleep": bool(pw["sleep"])}
     return out
 
 
@@ -359,12 +368,18 @@ def _send(node, kind, *data):
         os.close(fd)
 
 
-def _apply_xbox(xbox):
-    """Returns False when the controller's hidraw node is missing."""
+def _apply_xbox(xbox, power):
+    """The LED power mask (Xbox button and lights-while-asleep bits) plus the button's level and
+    breathing. Returns False when the controller's hidraw node is missing."""
     node = _pad_node()
     if not node:
         return False
-    mask = LED_MASK_DRIVER | (LED_MASK_SLEEP if _read(f"{LEDS}/sleep_animation") == "1" else 0)
+    want_sleep = "1" if power["sleep"] else "0"
+    current = _read(f"{LEDS}/sleep_animation")
+    if current is not None and current != want_sleep:
+        # The driver writes its own mask (without the Xbox bit) here; ours follows below.
+        _write(f"{LEDS}/sleep_animation", want_sleep)
+    mask = LED_MASK_DRIVER | (LED_MASK_SLEEP if power["sleep"] else 0)
     if xbox["enabled"]:
         mask |= LED_MASK_XBOX
     _send(node, "feature", 0x5A, 0xD1, 0x09, 0x01, mask)
@@ -429,11 +444,12 @@ class Plugin:
         source = _source()
         tdp, own = _tdp_for(settings, self.game_id, source)
         spl_lo, spl_hi = _range(SPL)
-        rings, xbox = _lights(settings)
+        rings, xbox, power = _lights(settings)
         return {
             "lights": {
                 "rings": rings,
                 "xbox_light": xbox,
+                "led_power": power,
                 "pad_present": _pad_node() is not None,
             },
             "charge_limit": settings.get("charge_limit"),
@@ -528,14 +544,14 @@ class Plugin:
 
     async def _apply_lights(self, why, xbox_too=True):
         """Send the lights. xbox_too=False sends only the rings (a ring change from the panel)."""
-        rings, xbox = _lights(_load())
+        rings, xbox, power = _lights(_load())
         loop = asyncio.get_running_loop()
         got_pad = None
         async with _light_lock:
             try:
                 if xbox_too:
                     # The mask write blanks the rings, so it goes first and the rings follow.
-                    got_pad = await loop.run_in_executor(None, _apply_xbox, xbox)
+                    got_pad = await loop.run_in_executor(None, _apply_xbox, xbox, power)
                     await asyncio.sleep(0.1)
                 got_rings = await loop.run_in_executor(None, _apply_rings, rings, xbox_too)
             except OSError as e:
@@ -549,7 +565,7 @@ class Plugin:
         if xbox_too:
             xbox_text = (f"level {xbox['level']}{' breathing' if xbox['breathe'] else ''}" if xbox["enabled"] else "off") \
                 if got_pad else "controller missing"
-            text += f", Xbox button {xbox_text}"
+            text += f", Xbox button {xbox_text}, lit while asleep {'on' if power['sleep'] else 'off'}"
         decky.logger.info(text)
 
     def _schedule_lights(self, why, delay=WAKE_SETTLE):
@@ -569,7 +585,7 @@ class Plugin:
             for key, values in clean.items():
                 settings.setdefault(key, {}).update(values)
         await _modify(merge)
-        await self._apply_lights("panel", xbox_too="xbox_light" in clean)
+        await self._apply_lights("panel", xbox_too="xbox_light" in clean or "led_power" in clean)
         return await self.get_state()
 
     async def resume(self):
@@ -592,7 +608,8 @@ class Plugin:
                     decky.logger.info(f"power source -> {current}")
                     await self._apply_tdp()
                 now_asleep = _asleep_seconds()
-                if now_asleep - asleep > 5:
+                # The gap only grows while suspended, so any growth is a real sleep; 5 s missed short naps.
+                if now_asleep - asleep > 1:
                     decky.logger.info(f"woke after {now_asleep - asleep:.0f} s asleep")
                     self._schedule_lights("wake")
                 asleep = now_asleep
