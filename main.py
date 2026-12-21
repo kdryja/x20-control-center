@@ -43,6 +43,12 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   1 forward, 0 reverse (ally-x20-steamos patch 0011, from kndclark/ally_module and g-helper).
   Animated effects are dimmed with the 0-3 hardware level, feature 5d ba c5 c4 <level>, sent only
   when it changes (the MCU may store it). The static colour is scaled in software at level 3.
+* Home VPN (0.6.0): switches a NetworkManager WireGuard connection set up outside the plugin
+  ("Home VPN" by default, settings key vpn.connection) with nmcli. Optional settings: vpn.stream_host
+  ("address:port" of a Sunshine/Vibepollo/Apollo host reachable over the VPN; the panel then shows
+  whether it answers) and vpn.home_gateways (router MACs, saved with the panel's "Set this network as
+  home" button; the panel then says the VPN isn't needed there). Nothing runs in the background: the
+  checks only happen while the panel is open and the VPN is on.
 """
 import asyncio
 import colorsys
@@ -51,6 +57,8 @@ import glob
 import json
 import os
 import shutil
+import socket
+import struct
 import time
 
 import decky
@@ -85,6 +93,10 @@ _ring_sent = {"level": None, "effect": None}   # what the controller last got; N
 XBOX_DEFAULTS = {"enabled": False, "level": 3, "breathe": False}
 POWER_DEFAULTS = {"sleep": False}
 WAKE_SETTLE = 3   # seconds between a wake (or a new controller) and re-sending the lights
+
+VPN_DEFAULTS = {"connection": "Home VPN", "stream_host": "", "home_gateways": []}
+VPN_PROBE_EVERY = 15   # seconds between reachability checks while the panel is open
+_vpn = {"conn": None, "iface": None, "checked_at": 0, "probe": None, "probe_at": 0, "message": None}
 
 _wmi_lock = asyncio.Lock()        # debugfs dev_id/ctrl_param are shared state
 _settings_lock = asyncio.Lock()   # load-modify-save of settings.json
@@ -428,6 +440,129 @@ def _migrate_x20_power():
     return True
 
 
+# ---------- home VPN ----------
+
+def _clean_env():
+    # Decky's bundled Python sets LD_LIBRARY_PATH to its own libraries; system tools must not see them.
+    env = dict(os.environ)
+    orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    if orig:
+        env["LD_LIBRARY_PATH"] = orig
+    return env
+
+
+async def _cmd(*args, timeout=20):
+    try:
+        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.STDOUT, env=_clean_env())
+    except OSError as e:
+        return 127, str(e)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 124, f"{args[0]} timed out"
+    return proc.returncode, out.decode(errors="replace").strip()
+
+
+def _vpn_settings(settings):
+    v = dict(VPN_DEFAULTS)
+    v.update({k: settings.get("vpn", {}).get(k, v[k]) for k in VPN_DEFAULTS})
+    return v
+
+
+async def _vpn_connection(cfg):
+    """(connection exists and is WireGuard, its interface name), cached for 30 s."""
+    now = time.monotonic()
+    if _vpn["conn"] != cfg["connection"] or now - _vpn["checked_at"] > 30:
+        rc, out = await _cmd("nmcli", "-g", "connection.type,connection.interface-name",
+                             "connection", "show", cfg["connection"], timeout=10)
+        lines = out.splitlines() if rc == 0 else []
+        ok = len(lines) >= 2 and lines[0] == "wireguard" and lines[1]
+        _vpn.update(conn=cfg["connection"], iface=lines[1] if ok else None, checked_at=now)
+    return _vpn["iface"]
+
+
+def _default_gateway():
+    """(gateway IP, its MAC) of the IPv4 default route, or (None, None)."""
+    try:
+        with open("/proc/net/route") as f:
+            rows = [line.split() for line in f.readlines()[1:]]
+        gw = next((socket.inet_ntoa(struct.pack("<L", int(r[2], 16))) for r in rows
+                   if r[1] == "00000000" and int(r[2], 16)), None)
+        if gw is None:
+            return None, None
+        with open("/proc/net/arp") as f:
+            mac = next((r.split()[3].lower() for r in f.readlines()[1:] if r.split()[0] == gw), None)
+        return gw, mac if mac and mac != "00:00:00:00:00:00" else None
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def _parse_host(value):
+    host, _, port = (value or "").strip().rpartition(":")
+    try:
+        return (host.strip("[]"), int(port)) if host else None
+    except ValueError:
+        return None
+
+
+async def _tcp_answers(host, port, timeout=2.5):
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        writer.close()
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+async def _handshake_age(iface):
+    rc, out = await _cmd("wg", "show", iface, "latest-handshakes", timeout=5)
+    stamps = [int(line.split()[1]) for line in out.splitlines() if rc == 0 and len(line.split()) == 2]
+    stamps = [t for t in stamps if t]
+    return int(time.time()) - max(stamps) if stamps else None
+
+
+async def _vpn_check(iface, stream):
+    """stream: the stream host answers (None when none is set); handshake: seconds since the
+    tunnel's last handshake (None = never, or wg not installed). Contacting the stream host is
+    what makes the tunnel handshake, so it goes first."""
+    result = {"stream": await _tcp_answers(*stream) if stream else None, "handshake_s": None}
+    result["handshake_s"] = await _handshake_age(iface)
+    _vpn["probe"], _vpn["probe_at"] = result, time.monotonic()
+    return result
+
+
+def _vpn_probe(iface, stream):
+    """The last check's result; starts a new check in the background when it's stale, so the
+    panel's poll never waits on the network. None until the first check finishes."""
+    task = _vpn.get("task")
+    if (task is None or task.done()) and time.monotonic() - _vpn["probe_at"] > VPN_PROBE_EVERY:
+        _vpn["task"] = asyncio.get_event_loop().create_task(_vpn_check(iface, stream))
+    return _vpn["probe"]
+
+
+async def _vpn_state(settings):
+    cfg = _vpn_settings(settings)
+    iface = await _vpn_connection(cfg)
+    active = bool(iface) and os.path.isdir(f"/sys/class/net/{iface}")
+    if not active:
+        _vpn["probe"], _vpn["probe_at"] = None, 0
+    gw, mac = _default_gateway()
+    stream = _parse_host(cfg["stream_host"])
+    return {
+        "connection": cfg["connection"],
+        "present": bool(iface),
+        "active": active,
+        "stream_host": cfg["stream_host"] if stream else "",
+        "gateway_known": bool(mac),
+        "at_home": bool(mac) and mac in cfg["home_gateways"],
+        "probe": _vpn_probe(iface, stream) if active else None,
+        "message": _vpn["message"],
+    }
+
+
 class Plugin:
     game_id = "default"
     game_name = ""
@@ -446,6 +581,7 @@ class Plugin:
         spl_lo, spl_hi = _range(SPL)
         rings, xbox, power = _lights(settings)
         return {
+            "vpn": await _vpn_state(settings),
             "lights": {
                 "rings": rings,
                 "xbox_light": xbox,
@@ -491,6 +627,42 @@ class Plugin:
             result = _devs(TRAVEL_DEV, value)
             decky.logger.info(f"DEVS 0x{TRAVEL_DEV:08x} {value}: {result}")
         return await self.get_state()
+
+    async def set_vpn(self, enabled):
+        cfg = _vpn_settings(_load())
+        action = "up" if enabled else "down"
+        rc, out = await _cmd("nmcli", "connection", action, cfg["connection"], timeout=45)
+        decky.logger.info(f"nmcli connection {action} {cfg['connection']}: rc={rc} {out[-300:]}")
+        _vpn["checked_at"] = 0
+        _vpn["message"] = None if rc == 0 else f"Couldn't turn the VPN {'on' if enabled else 'off'}: {out[-200:] or rc}"
+        if rc == 0 and enabled:
+            iface = await _vpn_connection(cfg)
+            if iface:
+                await _vpn_check(iface, _parse_host(cfg["stream_host"]))
+        return await self.get_state()
+
+    async def set_vpn_config(self, change):
+        """change: any of connection, stream_host ("address:port" or ""), home_gateways (list of MACs)."""
+        def apply(s):
+            v = _vpn_settings(s)
+            for k in VPN_DEFAULTS:
+                if k in change:
+                    v[k] = change[k]
+            v["home_gateways"] = sorted({m.lower() for m in v["home_gateways"]})
+            s["vpn"] = v
+        await _modify(apply)
+        _vpn.update(checked_at=0, probe=None, probe_at=0)
+        return await self.get_state()
+
+    async def set_home_network(self, is_home):
+        """Add (or remove) the current network's router to the networks the panel calls home."""
+        _, mac = _default_gateway()
+        if not mac:
+            _vpn["message"] = "Couldn't read this network's router address."
+            return await self.get_state()
+        gateways = set(_vpn_settings(_load())["home_gateways"])
+        gateways = gateways | {mac} if is_home else gateways - {mac}
+        return await self.set_vpn_config({"home_gateways": sorted(gateways)})
 
     async def reapply(self):
         settings = _load()

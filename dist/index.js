@@ -26,6 +26,8 @@ const setGame = callable("set_game");
 const setTdp = callable("set_tdp");
 const resume = callable("resume");
 const setLights = callable("set_lights");
+const setVpn = callable("set_vpn");
+const setHomeNetwork = callable("set_home_network");
 
 function currentGame() {
     const app = DFL.Router && DFL.Router.MainRunningApp;
@@ -41,6 +43,21 @@ function statusLine(st) {
     if (st.current_ma) parts.push(`${(st.current_ma / 1000).toFixed(1)} A`);
     parts.push(st.charger_w ? `charger ${st.charger_w} W` : "no charger");
     return parts.join(" · ");
+}
+
+function vpnLine(v) {
+    const home = v.at_home ? " This is your home network, so it isn't needed here." : "";
+    if (!v.active) return "Off." + home;
+    const p = v.probe;
+    if (!p) return "On · checking…" + home;
+    if (p.stream === true) return `On · the streaming PC (${v.stream_host}) answers.` + home;
+    const linked = p.handshake_s != null && p.handshake_s < 180;
+    if (p.stream === false) {
+        return (linked ? "On · connected, but the streaming PC doesn't answer. It may be asleep."
+                       : "On, but the VPN server doesn't answer.") + home;
+    }
+    if (linked) return "On · connected." + home;
+    return "On." + home;
 }
 
 function tdpContext(t) {
@@ -287,6 +304,30 @@ function Content() {
                 })));
     }
 
+    const vpn = st && st.vpn;
+    const vpnSection = h(DFL.PanelSection, { title: "VPN" },
+        h(DFL.PanelSectionRow, null,
+            h(DFL.ToggleField, {
+                label: vpn ? vpn.connection : "VPN",
+                description: !vpn ? "…" : !vpn.present
+                    ? `No WireGuard connection named "${vpn.connection}" in NetworkManager.`
+                    : vpnLine(vpn),
+                checked: !!(vpn && vpn.active),
+                disabled: busy || !vpn || !vpn.present,
+                onChange: run(setVpn),
+            })),
+        vpn && vpn.present ? h(DFL.PanelSectionRow, null,
+            h(DFL.ToggleField, {
+                label: "This is my home network",
+                description: vpn.gateway_known
+                    ? "Remembers this network's router, so the panel can tell you when the VPN isn't needed."
+                    : "Not connected to a network with a router.",
+                checked: !!vpn.at_home,
+                disabled: busy || !vpn.gateway_known,
+                onChange: run(setHomeNetwork),
+            })) : null,
+        vpn && vpn.message ? h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "VPN", focusable: true }, vpn.message)) : null);
+
     return h(React.Fragment, null,
         tdpSection,
         h(DFL.PanelSection, { title: "Battery" },
@@ -310,6 +351,7 @@ function Content() {
                 })),
             h(DFL.PanelSectionRow, null,
                 h(DFL.Field, { label: "Now", focusable: true }, statusLine(st)))),
+        vpnSection,
         lightsSection,
         err ? h(DFL.PanelSection, { title: "Error" },
             h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "Error" }, err))) : null

@@ -5,6 +5,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for t
 - **TDP per game.** Separate values on battery and on the charger, applied when the running game changes, when you plug in or unplug, and after sleep.
 - **Charge limit.** 80% or off. That is all the X20 firmware supports (see below).
 - **Travel Mode.** Armoury Crate's 65 W charging cap, toggled from Linux.
+- **Home VPN.** A switch for a WireGuard connection set up in NetworkManager (see [Home VPN](#home-vpn)). While it's on and the panel is open, it can show whether your streaming PC answers.
 - **Lights.** The stick rings (static colour, breathing, strobe, colour cycle or rainbow, with brightness and speed) and the green Xbox button light (on/off, three brightness levels, breathing), plus Armoury Crate's "Sleep" lighting option (the lights pulse while the X20 sleeps on the charger).
 
 Up to version 0.2.x it was called **X20 Power**. See [Upgrading from X20 Power](#upgrading-from-x20-power).
@@ -23,6 +24,7 @@ Use at your own risk.
 | Charge limit on/off | By charging behaviour: holds at 80%, also overnight on the charger, and resumes charging when switched off. Holding after a reboot isn't confirmed yet. |
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
 | Lights | By eye: both stick rings follow the colour and brightness sliders, the ring effects work, and the Xbox button turns on and off with the rings staying lit. Lights while asleep: the rings pulse in sleep on the charger with it on and stay dark with it off, and they come back after a wake, short naps included. |
+| Home VPN | On the X20 over a phone hotspot (5G): picture, sound and controls streamed from the PC through the VPN. A 4K, 120 fps, 113 Mbps stream fell behind after about 10 s, so use a lower bitrate away from home. The switch turns the connection on and off, and the panel tells home from elsewhere. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -42,6 +44,27 @@ All of this was tested by watching `charge_now` and `current_now`, not by readin
 | `0x64` (100) | limit off, charging resumes within seconds |
 
 So the EC ignores the number and only does **80% or no limit**, which matches Armoury Crate SE offering only an 80% option on this model. The plugin sends `0xD0` then `0x50` for "on" and `0x64` for "off". With the value at 80, the firmware's `_BST` reports the hold properly ("Not charging").
+
+## Home VPN
+
+The plugin doesn't hold any VPN keys or addresses itself. It switches a NetworkManager WireGuard
+connection on and off with `nmcli`, so that connection has to exist first, for example:
+
+    sudo nmcli connection import type wireguard file wg_home.conf
+    sudo nmcli connection modify wg_home connection.id "Home VPN" connection.autoconnect no
+
+Nothing runs in the background for it: the plugin only looks at the connection while its panel is
+open and the VPN is on. Settings, in `~/homebrew/settings/x20-control-center/settings.json` under
+`"vpn"` (all optional):
+
+| Key | Default | What it does |
+|---|---|---|
+| `connection` | `"Home VPN"` | Name of the NetworkManager connection to switch |
+| `stream_host` | `""` | `"address:port"` of a Sunshine/Apollo/Vibepollo host reachable over the VPN (HTTP port, usually 47989). The panel then shows whether it answers. |
+| `home_gateways` | `[]` | MAC addresses of your home router(s). Set with the panel's **This is my home network** switch; the panel then says the VPN isn't needed there. |
+
+With `wireguard-tools` installed, the panel also uses the tunnel's last handshake to tell "the
+streaming PC doesn't answer" from "the VPN server doesn't answer".
 
 ## Travel Mode
 
