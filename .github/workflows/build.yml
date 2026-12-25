@@ -19,8 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check main.py compiles
-        run: python3 -m py_compile main.py
+      - name: Check the backend compiles
+        run: python3 -m py_compile main.py py_modules/x20cc/*.py
+
+      - name: Test the backend
+        run: python3 -m unittest discover -s tests
 
       - name: Check dist/index.js parses
         run: node --check dist/index.js

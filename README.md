@@ -3,10 +3,15 @@
 A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for the **ASUS ROG Xbox Ally X20** (board RC74XA) on Linux. It adds these to the Quick Access menu:
 
 - **TDP per game.** Separate values on battery and on the charger, applied when the running game changes, when you plug in or unplug, and after sleep.
-- **Charge limit.** 80% or off. That is all the X20 firmware supports (see below).
+- **Charge limit.** 80% or off. That is all the X20 firmware supports (see below). **Charge to 100% once** lifts it until the battery is full. Battery health is shown with its history.
 - **Travel Mode.** Armoury Crate's 65 W charging cap, toggled from Linux.
 - **Home VPN.** A switch for a WireGuard connection set up in NetworkManager (see [Home VPN](#home-vpn)). While it's on and the panel is open, it can show whether your streaming PC answers.
 - **Lights.** The stick rings (static colour, breathing, strobe, colour cycle or rainbow, with brightness and speed) and the green Xbox button light (on/off, three brightness levels, breathing), plus Armoury Crate's "Sleep" lighting option (the lights pulse while the X20 sleeps on the charger).
+
+- **Controller.** Which controller Steam and games see (Xbox, DualSense Edge, Steam Deck and so on), overall and per game, a **Reconnect** button, vibration strength and a vibration test. Replaces [DeckyPlumber](https://github.com/aarron-lee/DeckyPlumber) for choosing the type; it has no button-mapping editor.
+- **Fans.** Un-sticks fans that stay loud after sleep, and an optional custom curve.
+- **Speaker sound.** Your own PipeWire filter chains for the built-in speakers (see [Speaker sound](#speaker-sound)).
+- **More.** CPU boost, controller power saving in sleep, boot sound, and a BIOS update check that only runs when you press it.
 
 Up to version 0.2.x it was called **X20 Power**. See [Upgrading from X20 Power](#upgrading-from-x20-power).
 
@@ -25,6 +30,11 @@ Use at your own risk.
 | Travel Mode | By behaviour: on a 100 W charger that makes the X20 connect and disconnect it about once a second instead of charging, switching Travel Mode on stops the loop. The 65 W cap itself hasn't been measured. |
 | Lights | By eye: both stick rings follow the colour and brightness sliders, the ring effects work, and the Xbox button turns on and off with the rings staying lit. Lights while asleep: the rings pulse in sleep on the charger with it on and stay dark with it off, and they come back after a wake, short naps included. |
 | Home VPN | On the X20 over a phone hotspot (5G): picture, sound and controls streamed from the PC through the VPN. A 4K, 120 fps, 113 Mbps stream fell behind after about 10 s, so use a lower bitrate away from home. The switch turns the connection on and off, and the panel tells home from elsewhere. |
+| Controller | On the X20: switching between Xbox Elite and DualSense Edge and back, and Reconnect, about 3 s each. The other types and the recovery from a dead controller are only tested against a simulated InputPlumber. |
+| Vibration | By feel: the test buzz, and the strength slider down to 10%. |
+| Fans | The custom curve changes the measured speed, and automatic control comes back afterwards. The reset after a wake runs and the fans settle at their normal 3000 rpm, but the loud-fan fault didn't occur during testing, so curing it isn't confirmed. |
+| CPU boost, firmware switches | CPU boost off drops the top clock from 3.3 to 2.0 GHz (at 15 W). Controller power saving and boot sound are checked by reading the setting back. |
+| Charge to 100% once, speaker sound | Tested only against simulated hardware (`tests/`) and, for sound, in a PipeWire test setup. |
 | TDP | By power draw: in Hades II, APU power held flat at about 10 W with a 10 W setting and rose to 22–25 W at 20 W. The limits follow the slider, power source and running game. A light, frame-capped game (Spelunky 2 at about 8 W) didn't drop to a 7 W setting within 6 minutes. |
 
 ## Why the standard Linux charge limit doesn't work on the X20
@@ -61,7 +71,7 @@ open and the VPN is on. Settings, in `~/homebrew/settings/x20-control-center/set
 |---|---|---|
 | `connection` | `"Home VPN"` | Name of the NetworkManager connection to switch |
 | `stream_host` | `""` | `"address:port"` of a Sunshine/Apollo/Vibepollo host reachable over the VPN (HTTP port, usually 47989). The panel then shows whether it answers. |
-| `home_gateways` | `[]` | MAC addresses of your home router(s). Set with the panel's **This is my home network** switch; the panel then says the VPN isn't needed there. |
+| `home_gateways` | `[]` | MAC addresses of your home router(s). Set with the panel's **I'm at home** switch; the panel then says the VPN isn't needed there. |
 
 With `wireguard-tools` installed, the panel also uses the tunnel's last handshake to tell "the
 streaming PC doesn't answer" from "the VPN server doesn't answer".
@@ -108,17 +118,44 @@ It doesn't use the kernel's LED device (`/sys/class/leds/ally:rgb:joystick_rings
 | Breathing | feature | `5a d1 21 02 <0 or 1> 08` |
 | Brightness 0–3 | output | `5d d1 20 01 <level>` |
 
-**Lights while asleep** is the mask's sleep bit (`0x04`), which is Armoury Crate's lighting option "Sleep" ("available when the computer is plugged in"): with it on, the lights pulse while the X20 sleeps on the charger. `hid-asus-ally` keeps its own copy of that bit as the `sleep_animation` attribute of the ring LED device and writes it when it probes the controller, so the plugin keeps the attribute in sync as well.
+**Pulse while asleep on charger** is the mask's sleep bit (`0x04`), which is Armoury Crate's lighting option "Sleep" ("available when the computer is plugged in"): with it on, the lights pulse while the X20 sleeps on the charger. `hid-asus-ally` keeps its own copy of that bit as the `sleep_animation` attribute of the ring LED device and writes it when it probes the controller, so the plugin keeps the attribute in sync as well.
 
 `hid-asus-ally` writes the mask when it probes the controller, without the Xbox bit, and the controller comes back from sleep with the light dark. So the plugin sends the lights again at start, a few seconds after every wake, and whenever the controller is probed again. It keeps the driver's own mask bits, including `sleep_animation`. These reports are volatile: nothing is written to the controller's flash.
 
 On first start the plugin imports the stick-ring colour, brightness and on/off state from [HueSync](https://github.com/honjow/HueSync)'s default profile, if HueSync's settings are there. Uninstall HueSync afterwards, or the two will fight over the rings.
+
+## Fans
+
+After a sleep, the X20's embedded controller can carry on with an outdated automatic fan speed, so both fans stay loud on a cool chip. The OGC kernel works around the same fault on board RC73XA only. The plugin loads a fan curve for 4 seconds after each wake, which makes the controller work the speed out again, and then hands the fans back to the firmware. It does the same, at most three times per wake, when the fans stay above 4800 rpm for 20 seconds with the CPU below 55 °C.
+
+It never keeps the factory curve pinned, because the table the X20 reports isn't a usable curve: every GPU temperature in it is 0 and the CPU's top four are 255. The custom curve can't go below 3% at 55 °C, 15% at 65 °C, 35% at 75 °C and 60% at 85 °C. The percentages are fan duty, which isn't linear in speed (CPU fan, measured):
+
+| Duty | 0% | 1–6% | 10% | 15% | 25% | 40% | 60% | 85% |
+|---|---|---|---|---|---|---|---|---|
+| rpm | off | 3000 | 3300 | 3500 | 3900 | 4400 | 5250 | 6150 |
+
+ASUS's automatic control idles at about 3000 rpm.
+
+The idea comes from lonsdaleite's Ally Fix and bassobr's [Decky-Ally-Companion](https://github.com/bassobr/Decky-Ally-Companion) (both MIT).
+
+## Controller
+
+The type is an [InputPlumber](https://github.com/ShadowBlip/InputPlumber) target device, set over D-Bus. On first start the plugin copies DeckyPlumber's default and per-game types. While DeckyPlumber is installed, the plugin leaves the controller alone, so the two can't fight. `sudo ./install.sh --replace-deckyplumber` removes DeckyPlumber and keeps its settings folder.
+
+InputPlumber's Xbox targets can stop working when a game that uses them directly exits ([InputPlumber#859](https://github.com/ShadowBlip/InputPlumber/issues/859)). The plugin notices the missing controller and attaches a new one. If that fails it restarts InputPlumber, at most three times in 15 minutes. The method follows Decky-Ally-Companion.
+
+## Speaker sound
+
+The section appears once there is a profile in `~/homebrew/settings/x20-control-center/sound/`: a PipeWire filter-chain config named `<id>.conf`, with `# name: Shown Name` as its first line. The chain must be a WirePlumber smart filter (`filter.smart = true`) aimed at the speaker sink; headphones, HDMI and Bluetooth then stay untouched. The plugin runs it as your user in its own process. **Plain** ends that process.
+
+No profile is included. The X20's two TAS2783 amplifiers already load ASUS's speaker tuning from `linux-firmware`, and ASUS's Dolby file for this model holds no speaker correction. Converted for PipeWire, its Music mode measured nearly flat in tone, with a very large bass boost and heavy levelling.
 
 ## Requirements
 
 - A kernel with `asus-armoury` (`/sys/class/firmware-attributes/asus-armoury/`).
 - `asus-nb-wmi` with debugfs (`CONFIG_DEBUG_FS=y`; `/sys/kernel/debug/asus-nb-wmi/` must exist). The plugin runs as root (`"flags": ["root"]`).
 - Decky Loader 3.x.
+- For the controller type, InputPlumber. For the fans, `asus_custom_fan_curve` (part of `asus-wmi`).
 - For the lights, `hid-asus-ally` (OGC kernel, or upstream once it lands there).
 
 ## Install
@@ -153,7 +190,8 @@ X20 Control Center installs to a new folder, `x20-control-center`, so Decky trea
 
 - The frontend (`dist/index.js`) is hand-written, so there's no Node build step. It uses the globals Decky provides (`window.SP_REACT`, `window.DFL`) and the loader API connection used by `@decky/api`. `package.json` must keep `"type": "module"`. Without it, Decky loads the file as a legacy script and fails with "Unexpected token export".
 - `tools/cdp_compile.py` syntax-checks `dist/index.js` in Steam's own JS engine. It compiles but doesn't run the file, through the CEF debug port Decky enables. Run it on the device: `python3 tools/cdp_compile.py dist/index.js`.
-- `python3 tools/build_zip.py` builds the Decky ZIP (`x20-control-center.zip`) into `build/`. The [Build workflow](.github/workflows/build.yml) runs it on every push and pull request, after checking that `main.py` compiles and `dist/index.js` parses. The ZIP is kept as a workflow artifact.
+- `python3 tools/build_zip.py` builds the Decky ZIP (`x20-control-center.zip`) into `build/`. The [Build workflow](.github/workflows/build.yml) runs it on every push and pull request, after checking that the Python compiles, the tests pass and `dist/index.js` parses. The ZIP is kept as a workflow artifact.
+- `python3 -m unittest discover -s tests` runs the backend against simulated hardware.
 - To release, bump `version` in `package.json`, commit, then push a matching tag (`git tag v0.3.0 && git push origin v0.3.0`). The workflow publishes a release with the ZIP and its SHA-256, and refuses a tag that doesn't match `package.json`.
 - `tools/x20-wmi-read.ps1` is the read-only Windows script used to find Travel Mode. Run it in an elevated PowerShell.
 - The debugfs interface is meant for debugging, not as a stable API. The proper fix is for the kernel's `asus-wmi` driver to learn the X20's charge-limit sequence.

@@ -17,7 +17,8 @@ import time
 import zipfile
 
 NAME = "x20-control-center"
-FILES = ["plugin.json", "package.json", "main.py", "dist/index.js", "LICENSE", "README.md"]
+FILES = ["plugin.json", "package.json", "main.py", "dist/index.js", "LICENSE", "README.md",
+         *(f"py_modules/x20cc/{m}.py" for m in ("__init__", "common", "controller", "extras", "fans", "sound"))]
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "build"))

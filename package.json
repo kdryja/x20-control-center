@@ -1,7 +1,7 @@
 {
   "name": "x20-control-center",
-  "version": "0.6.0",
-  "description": "Charge limit, Travel Mode, per-game TDP, lights and a home VPN switch for the ROG Xbox Ally X20",
+  "version": "0.7.0",
+  "description": "Charge limit, Travel Mode, per-game TDP and controller type, fans, speaker sound, lights and a home VPN switch for the ROG Xbox Ally X20",
   "type": "module",
   "license": "MIT"
 }

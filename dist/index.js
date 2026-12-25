@@ -28,6 +28,20 @@ const resume = callable("resume");
 const setLights = callable("set_lights");
 const setVpn = callable("set_vpn");
 const setHomeNetwork = callable("set_home_network");
+const setChargeOnce = callable("set_charge_once");
+const setFans = callable("set_fans");
+const resetFans = callable("reset_fans");
+const setController = callable("set_controller");
+const reconnectController = callable("reconnect_controller");
+const setSound = callable("set_sound");
+const setVibration = callable("set_vibration");
+const testVibration = callable("test_vibration");
+const setCpuBoost = callable("set_cpu_boost");
+const setFirmware = callable("set_firmware");
+const checkBios = callable("check_bios");
+
+// Which folded sections are open; kept while Steam runs, so the panel reopens the way you left it.
+const openSections = {};
 
 function currentGame() {
     const app = DFL.Router && DFL.Router.MainRunningApp;
@@ -41,36 +55,32 @@ function statusLine(st) {
     if (!st) return "…";
     const parts = [`${st.capacity ?? "?"}%`, st.status ?? "?"];
     if (st.current_ma) parts.push(`${(st.current_ma / 1000).toFixed(1)} A`);
-    parts.push(st.charger_w ? `charger ${st.charger_w} W` : "no charger");
+    if (st.charger_w) parts.push(`${st.charger_w} W charger`);
     return parts.join(" · ");
 }
 
 function vpnLine(v) {
-    const home = v.at_home ? " This is your home network, so it isn't needed here." : "";
-    if (!v.active) return "Off." + home;
+    if (v.message) return v.message;
+    if (!v.active) return v.at_home ? "Not needed at home" : null;
     const p = v.probe;
-    if (!p) return "On · checking…" + home;
-    if (p.stream === true) return `On · the streaming PC (${v.stream_host}) answers.` + home;
+    if (!p) return "Connecting…";
+    if (p.stream === true) return "Connected · PC is on";
     const linked = p.handshake_s != null && p.handshake_s < 180;
-    if (p.stream === false) {
-        return (linked ? "On · connected, but the streaming PC doesn't answer. It may be asleep."
-                       : "On, but the VPN server doesn't answer.") + home;
-    }
-    if (linked) return "On · connected." + home;
-    return "On." + home;
+    if (p.stream === false) return linked ? "Connected · PC not answering" : "VPN server not answering";
+    return linked ? "Connected" : "On";
 }
 
 function tdpContext(t) {
     const who = t.game_id === "default" ? "Default" : (t.game_name || `App ${t.game_id}`);
-    const where = t.source === "ac" ? "on charger" : "on battery";
-    const own = t.game_id === "default" ? "" : (t.own ? "" : " (using default)");
+    const where = t.source === "ac" ? "charger" : "battery";
+    const own = t.game_id === "default" || t.own ? "" : " · default";
     return `${who} · ${where}${own}`;
 }
 
 function limitsLine(t) {
     const l = t.limits || {};
     const apu = t.apu_w == null ? "" : ` · APU ${t.apu_w} W`;
-    return `SPL ${l.ppt_pl1_spl} / SPPT ${l.ppt_pl2_sppt} / FPPT ${l.ppt_pl3_fppt} W · ${t.platform_profile}${apu}`;
+    return `${l.ppt_pl1_spl} / ${l.ppt_pl2_sppt} / ${l.ppt_pl3_fppt} W${apu}`;
 }
 
 function hsvColor(hue, saturation) {
@@ -145,6 +155,56 @@ const notches3 = (a, b, c) => [
     { notchIndex: 2, label: c, value: 3 },
 ];
 
+const row = (key, el) => h(DFL.PanelSectionRow, { key }, el);
+
+// A section behind one button; the line under it is live status only.
+function Fold({ id, title, summary, children }) {
+    const [open, setOpen] = React.useState(!!openSections[id]);
+    return h(DFL.PanelSection, null,
+        row("fold", h(DFL.ButtonItem, {
+            layout: "below",
+            description: open ? null : summary,
+            onClick: () => { openSections[id] = !open; setOpen(!open); },
+        }, `${title} ${open ? "▴" : "▾"}`)),
+        open ? children : null);
+}
+
+// One slider per curve point. A component of its own, so each has its own draft state.
+function CurvePoint({ index, fans, slider }) {
+    const [draft, onChange] = slider((value) => {
+        const curve = [...fans.curve];
+        curve[index] = value;
+        // Later points can't be lower, so push them up; the backend enforces the same.
+        for (let i = index + 1; i < curve.length; i++) curve[i] = Math.max(curve[i], value);
+        for (let i = index - 1; i >= 0; i--) curve[i] = Math.min(curve[i], value);
+        return setFans({ curve });
+    });
+    return row(`p${index}`, h(DFL.SliderField, {
+        label: `${fans.curve_temps[index]} °C`,
+        value: draft ?? fans.curve[index], min: fans.curve_floor[index], max: 100, step: 1,
+        showValue: true, valueSuffix: "%", onChange,
+    }));
+}
+
+function fansLine(f) {
+    const rpm = (f.rpm || []).filter((r) => r >= 0).join(" / ");
+    return [rpm ? `${rpm} rpm` : "no fan reading", f.temp == null ? null : `${f.temp} °C`].filter(Boolean).join(" · ");
+}
+
+function biosLine(b) {
+    if (!b.newest) return `Installed: ${b.installed || "?"}`;
+    if (b.newest.error) return b.newest.error;
+    return Number(b.newest.version) > Number(b.installed)
+        ? `${b.newest.version} available (installed: ${b.installed})`
+        : `${b.installed} is the newest`;
+}
+
+const BOOST_OPTIONS = [
+    { data: "on", label: "On" },
+    { data: "battery", label: "Off on battery" },
+    { data: "off", label: "Off" },
+];
+
 function Content() {
     const [st, setSt] = React.useState(null);
     const [busy, setBusy] = React.useState(false);
@@ -191,10 +251,7 @@ function Content() {
     const [ringDraft, onRingBrightness] = slider(sendLights("rings", "brightness"));
     const [levelDraft, onLevel] = slider(sendLights("xbox_light", "level"));
     const [speedDraft, onSpeed] = slider(sendRingSpeed);
-
-    let desc = "Holds the battery at 80%. The X20 firmware only supports 80% or full.";
-    if (st && st.charge_limit === null) desc += " Not set from here yet.";
-    if (st && !st.debugfs) desc = "asus-nb-wmi debugfs is missing, so the limit can't be set.";
+    const [strengthDraft, onStrength] = slider((v) => setVibration({ strength: v }));
 
     const t = st && st.tdp;
     const tdpSection = t && t.supported
@@ -212,7 +269,7 @@ function Content() {
                     onChange: onTdp,
                 })),
             h(DFL.PanelSectionRow, null,
-                h(DFL.Field, { label: "Limits now", focusable: true }, limitsLine(t))))
+                h(DFL.Field, { label: "Limits", focusable: true }, limitsLine(t))))
         : null;
 
     const lt = st && st.lights;
@@ -250,7 +307,6 @@ function Content() {
             h(DFL.PanelSectionRow, { key: "bright" },
                 h(DFL.SliderField, {
                     label: "Ring brightness", value: ringDraft ?? rings.brightness, min: 0, max: 100, step: 1,
-                    description: animated ? "Effects have three brightness steps." : null,
                     showValue: true, valueSuffix: "%", onChange: onRingBrightness,
                 })),
             animated ? h(DFL.PanelSectionRow, { key: "speed" },
@@ -278,11 +334,12 @@ function Content() {
                     onChange: run((v) => setLights({ xbox_light: { breathe: v } })),
                 })),
         ] : [];
-        lightsSection = h(DFL.PanelSection, { title: "Lights" },
+        const lit = [rings.enabled ? "Rings" : null, xbox.enabled ? "Xbox button" : null].filter(Boolean).join(" · ");
+        lightsSection = h(Fold, { id: "lights", title: "Lights", summary: lit || "Off" },
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
                     label: "Stick rings",
-                    description: lt.pad_present ? null : "The controller's HID interface isn't there.",
+                    description: lt.pad_present ? null : "Controller not found",
                     checked: !!rings.enabled, disabled: busy || !lt.pad_present,
                     onChange: run((v) => setLights({ rings: { enabled: v } })),
                 })),
@@ -290,43 +347,121 @@ function Content() {
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
                     label: "Xbox button light",
-                    description: lt.pad_present ? "Green only, like on Windows." : "The controller's HID interface isn't there.",
                     checked: !!xbox.enabled, disabled: busy || !lt.pad_present,
                     onChange: run((v) => setLights({ xbox_light: { enabled: v } })),
                 })),
             ...xboxRows,
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
-                    label: "Lights while asleep",
-                    description: "Pulses the lights while the X20 sleeps on the charger, like Armoury Crate's Sleep lighting option.",
+                    label: "Pulse while asleep on charger",
                     checked: !!(lt.led_power && lt.led_power.sleep), disabled: busy || !lt.pad_present,
                     onChange: run((v) => setLights({ led_power: { sleep: v } })),
                 })));
     }
 
+    const inGame = !!(t && t.game_id !== "default");
+    const c = st && st.controller;
+    let controllerSection = null;
+    if (c) {
+        const options = Object.entries(c.modes).map(([data, label]) => ({ data, label }));
+        if (inGame) options.unshift({ data: "", label: `Default (${c.modes[c.default] || c.default})` });
+        controllerSection = h(Fold, {
+            id: "controller", title: "Controller",
+            summary: c.message || `${c.modes[c.now] || "Unknown"}${c.own ? " · this game" : ""}`,
+        },
+            row("type", h(DFL.DropdownItem, {
+                label: inGame ? "Type for this game" : "Type",
+                description: c.deckyplumber
+                    ? "Uninstall DeckyPlumber first"
+                    : c.message,
+                rgOptions: options,
+                selectedOption: inGame && !c.own ? "" : c.mode,
+                disabled: busy || c.deckyplumber,
+                onChange: (opt) => run(setController)(opt.data),
+            })),
+            row("reconnect", h(DFL.ButtonItem, {
+                layout: "below", disabled: busy,
+                onClick: () => run(() => reconnectController())(),
+            }, "Reconnect controller")),
+            row("strength", h(DFL.SliderField, {
+                label: "Vibration strength",
+                value: strengthDraft ?? st.vibration.strength ?? 100, min: 0, max: 100, step: 5,
+                showValue: true, valueSuffix: "%", onChange: onStrength,
+            })),
+            row("test", h(DFL.ButtonItem, {
+                layout: "below", disabled: busy, onClick: () => run(() => testVibration())(),
+            }, "Test vibration")));
+    }
+
+    const f = st && st.fans;
+    const fansSection = f && f.available ? h(Fold, { id: "fans", title: "Fans", summary: fansLine(f) },
+        row("now", h(DFL.Field, { label: "Now", focusable: true }, fansLine(f))),
+        row("fix", h(DFL.ToggleField, {
+            label: "Fix loud fans after sleep",
+            checked: !!f.fix, disabled: busy, onChange: run((v) => setFans({ fix: v })),
+        })),
+        row("reset", h(DFL.ButtonItem, {
+            layout: "below", disabled: busy, onClick: () => run(() => resetFans())(),
+        }, "Reset fans")),
+        row("custom", h(DFL.ToggleField, {
+            label: "Custom curve",
+            checked: !!f.custom, disabled: busy, onChange: run((v) => setFans({ custom: v })),
+        })),
+        f.custom ? f.curve.map((_, index) => h(CurvePoint, { key: index, index, fans: f, slider })) : null) : null;
+
+    const snd = st && st.sound;
+    const soundSection = snd && snd.profiles.length ? h(DFL.PanelSection, { title: "Speakers" },
+        row("sound", h(DFL.DropdownItem, {
+            label: "Sound",
+            description: snd.message,
+            rgOptions: [{ data: "", label: "Plain" }, ...snd.profiles.map((p) => ({ data: p.id, label: p.name }))],
+            selectedOption: snd.selected || "",
+            disabled: busy,
+            onChange: (opt) => run(setSound)(opt.data || null),
+        }))) : null;
+
+    const fw = st && st.firmware;
+    const moreSection = fw ? h(Fold, { id: "more", title: "More" },
+        row("boost", h(DFL.DropdownItem, {
+            label: "CPU boost",
+            rgOptions: BOOST_OPTIONS, selectedOption: st.cpu_boost.choice || "on", disabled: busy,
+            onChange: (opt) => run(setCpuBoost)(opt.data),
+        })),
+        fw.mcu_powersave === null ? null : row("mcu", h(DFL.ToggleField, {
+            label: "Controller power saving",
+            checked: !!fw.mcu_powersave, disabled: busy, onChange: run((v) => setFirmware("mcu_powersave", v)),
+        })),
+        fw.boot_sound === null ? null : row("boot", h(DFL.ToggleField, {
+            label: "Boot sound",
+            checked: !!fw.boot_sound, disabled: busy, onChange: run((v) => setFirmware("boot_sound", v)),
+        })),
+        row("bios", h(DFL.ButtonItem, {
+            layout: "below", disabled: busy, description: biosLine(st.bios),
+            onClick: () => run(() => checkBios())(),
+        }, "Check for BIOS update"))) : null;
+
+    const health = st && st.health && st.health.now != null
+        ? `${st.health.now}%`
+            + (st.health.first && st.health.first[1] !== st.health.now ? ` (${st.health.first[1]}% on ${st.health.first[0]})` : "")
+        : null;
+
     const vpn = st && st.vpn;
-    const vpnSection = h(DFL.PanelSection, { title: "VPN" },
+    const vpnSection = h(DFL.PanelSection, null,
         h(DFL.PanelSectionRow, null,
             h(DFL.ToggleField, {
                 label: vpn ? vpn.connection : "VPN",
-                description: !vpn ? "…" : !vpn.present
-                    ? `No WireGuard connection named "${vpn.connection}" in NetworkManager.`
-                    : vpnLine(vpn),
+                description: !vpn ? null : vpn.present ? vpnLine(vpn) : "Not set up in NetworkManager",
                 checked: !!(vpn && vpn.active),
                 disabled: busy || !vpn || !vpn.present,
                 onChange: run(setVpn),
             })),
         vpn && vpn.present ? h(DFL.PanelSectionRow, null,
             h(DFL.ToggleField, {
-                label: "This is my home network",
-                description: vpn.gateway_known
-                    ? "Remembers this network's router, so the panel can tell you when the VPN isn't needed."
-                    : "Not connected to a network with a router.",
+                label: "I'm at home",
                 checked: !!vpn.at_home,
                 disabled: busy || !vpn.gateway_known,
                 onChange: run(setHomeNetwork),
-            })) : null,
-        vpn && vpn.message ? h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "VPN", focusable: true }, vpn.message)) : null);
+            })) : null);
 
     return h(React.Fragment, null,
         tdpSection,
@@ -334,25 +469,34 @@ function Content() {
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
                     label: "Limit charging to 80%",
-                    description: desc,
+                    description: st && !st.debugfs ? "Not available: debugfs is missing" : null,
                     checked: !!(st && st.charge_limit),
                     disabled: busy || !st || !st.debugfs,
                     onChange: run(setChargeLimit),
                 })),
+            st && st.charge_limit ? row("once", h(DFL.ToggleField, {
+                label: "Charge to 100% once",
+                checked: !!st.charge_once, disabled: busy || !st.debugfs, onChange: run(setChargeOnce),
+            })) : null,
             h(DFL.PanelSectionRow, null,
                 h(DFL.ToggleField, {
                     label: "Travel Mode",
                     description: st && st.travel_mode === null
-                        ? "Couldn't read Travel Mode."
-                        : "Caps charging at 65 W. Same setting as in Armoury Crate; it stays set across reboots.",
+                        ? "Not available"
+                        : "Caps charging at 65 W",
                     checked: !!(st && st.travel_mode),
                     disabled: busy || !st || st.travel_mode === null,
                     onChange: run(setTravelMode),
                 })),
             h(DFL.PanelSectionRow, null,
-                h(DFL.Field, { label: "Now", focusable: true }, statusLine(st)))),
+                h(DFL.Field, { label: "Now", focusable: true }, statusLine(st))),
+            health ? row("health", h(DFL.Field, { label: "Health", focusable: true }, health)) : null),
+        controllerSection,
+        fansSection,
+        soundSection,
         vpnSection,
         lightsSection,
+        moreSection,
         err ? h(DFL.PanelSection, { title: "Error" },
             h(DFL.PanelSectionRow, null, h(DFL.Field, { label: "Error" }, err))) : null
     );

@@ -49,6 +49,8 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
   whether it answers) and vpn.home_gateways (router MACs, saved with the panel's "Set this network as
   home" button; the panel then says the VPN isn't needed there). Nothing runs in the background: the
   checks only happen while the panel is open and the VPN is on.
+* Fans, controller type, speaker sound, vibration and the smaller switches (0.7.0) live in
+  py_modules/x20cc/, each with its own findings at the top.
 """
 import asyncio
 import colorsys
@@ -62,6 +64,11 @@ import struct
 import time
 
 import decky
+
+from x20cc import controller as pads
+from x20cc import extras, fans
+from x20cc.common import clean_env as _clean_env, cmd as _cmd, read as _read, read_int as _int, write as _write
+from x20cc.sound import Sound
 
 DBG = "/sys/kernel/debug/asus-nb-wmi"
 CHARGE_DEV = 0x00120057
@@ -96,35 +103,21 @@ WAKE_SETTLE = 3   # seconds between a wake (or a new controller) and re-sending 
 
 VPN_DEFAULTS = {"connection": "Home VPN", "stream_host": "", "home_gateways": []}
 VPN_PROBE_EVERY = 15   # seconds between reachability checks while the panel is open
-_vpn = {"conn": None, "iface": None, "checked_at": 0, "probe": None, "probe_at": 0, "message": None}
+_vpn = {"conn": None, "iface": None, "checked_at": 0, "probe": None, "probe_at": 0, "message": None, "message_until": 0}
 
 _wmi_lock = asyncio.Lock()        # debugfs dev_id/ctrl_param are shared state
 _settings_lock = asyncio.Lock()   # load-modify-save of settings.json
 _tdp_lock = asyncio.Lock()
 _light_lock = asyncio.Lock()
 
+DECKYPLUMBER_SETTINGS = os.path.join(os.path.dirname(os.path.dirname(SETTINGS)), "DeckyPlumber", "settings.json")
+_fans = fans.Fans(decky.logger)
+_pads = pads.Controller(decky.logger, os.path.dirname(os.path.abspath(__file__)))
+_sound = Sound(decky.logger, os.path.dirname(SETTINGS), getattr(decky, "DECKY_USER_HOME", "/nonexistent"))
+_bios = {"result": None}
+
 
 # ---------- small helpers ----------
-
-def _read(path, default=None):
-    try:
-        with open(path) as f:
-            return f.read().strip()
-    except OSError:
-        return default
-
-
-def _write(path, value):
-    with open(path, "w") as f:
-        f.write(f"{value}\n")
-
-
-def _int(path, default=0):
-    try:
-        return int(_read(path, str(default)))
-    except (TypeError, ValueError):
-        return default
-
 
 def _load():
     try:
@@ -440,36 +433,29 @@ def _migrate_x20_power():
     return True
 
 
+# ---------- settings of the x20cc modules ----------
+
+def _fan_settings(settings):
+    return {**fans.DEFAULTS, **(settings.get("fans") or {})}
+
+
+def _controller_settings(settings):
+    c = {**pads.DEFAULTS, **(settings.get("controller") or {})}
+    c["games"] = dict(c["games"])
+    return c
+
+
 # ---------- home VPN ----------
-
-def _clean_env():
-    # Decky's bundled Python sets LD_LIBRARY_PATH to its own libraries; system tools must not see them.
-    env = dict(os.environ)
-    orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    if orig:
-        env["LD_LIBRARY_PATH"] = orig
-    return env
-
-
-async def _cmd(*args, timeout=20):
-    try:
-        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.STDOUT, env=_clean_env())
-    except OSError as e:
-        return 127, str(e)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return 124, f"{args[0]} timed out"
-    return proc.returncode, out.decode(errors="replace").strip()
-
 
 def _vpn_settings(settings):
     v = dict(VPN_DEFAULTS)
     v.update({k: settings.get("vpn", {}).get(k, v[k]) for k in VPN_DEFAULTS})
     return v
+
+
+def _vpn_message(text):
+    """Shown in place of the status for 15 s; the details are in the log."""
+    _vpn.update(message=text, message_until=time.monotonic() + 15)
 
 
 async def _vpn_connection(cfg):
@@ -559,7 +545,7 @@ async def _vpn_state(settings):
         "gateway_known": bool(mac),
         "at_home": bool(mac) and mac in cfg["home_gateways"],
         "probe": _vpn_probe(iface, stream) if active else None,
-        "message": _vpn["message"],
+        "message": _vpn["message"] if time.monotonic() < _vpn["message_until"] else None,
     }
 
 
@@ -569,6 +555,22 @@ class Plugin:
     applied = None
     ac_task = None
     light_task = None
+    wake_task = None
+    tasks = set()
+
+    def _spawn(self, coro, what):
+        """A background job whose failure ends up in the log."""
+        async def run():
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                decky.logger.error(f"{what} failed: {e}")
+        task = asyncio.get_running_loop().create_task(run())
+        Plugin.tasks.add(task)
+        task.add_done_callback(Plugin.tasks.discard)
+        return task
 
     # ----- state for the panel -----
 
@@ -580,7 +582,23 @@ class Plugin:
         tdp, own = _tdp_for(settings, self.game_id, source)
         spl_lo, spl_hi = _range(SPL)
         rings, xbox, power = _lights(settings)
+        fan_cfg = _fan_settings(settings)
+        pad_cfg = _controller_settings(settings)
+        pad_mode, pad_own = pads.mode_for(pad_cfg, self.game_id)
+        history = settings.get("battery_health") or []
         return {
+            "fans": {"available": _fans.available(), **fan_cfg, "curve": fans.clean_curve(fan_cfg["curve"]),
+                     "curve_temps": fans.CURVE_TEMPS, "curve_floor": fans.CURVE_FLOOR, **_fans.readings()},
+            "controller": {"modes": pads.MODES, "default": pad_cfg["mode"], "mode": pad_mode, "own": pad_own,
+                           "now": _pads.current, "deckyplumber": _pads.blocked(), "message": _pads.message},
+            "sound": {"profiles": _sound.profiles(), "selected": settings.get("sound"),
+                      "running": _sound.running, "message": _sound.message},
+            "vibration": {"strength": (settings.get("vibration") or {}).get("strength")},
+            "cpu_boost": {"choice": settings.get("cpu_boost"), "now": _read(extras.BOOST)},
+            "firmware": extras.firmware_toggles(),
+            "charge_once": bool(settings.get("charge_once")),
+            "health": {"now": extras.battery_health(), "first": history[0] if history else None},
+            "bios": {"installed": extras.installed_bios(), "newest": _bios["result"]},
             "vpn": await _vpn_state(settings),
             "lights": {
                 "rings": rings,
@@ -614,12 +632,30 @@ class Plugin:
 
     async def set_charge_limit(self, enabled):
         enabled = bool(enabled)
+        await self._charge_devs(LIMIT_ON if enabled else LIMIT_OFF)
+        await _modify(lambda s: s.update(charge_limit=enabled, charge_once=False))
+        return await self.get_state()
+
+    async def _charge_devs(self, values):
         async with _wmi_lock:
-            for value in (LIMIT_ON if enabled else LIMIT_OFF):
+            for value in values:
                 result = _devs(CHARGE_DEV, value)
                 decky.logger.info(f"DEVS 0x{CHARGE_DEV:08x} 0x{value:x}: {result}")
-        await _modify(lambda s: s.__setitem__("charge_limit", enabled))
+
+    async def set_charge_once(self, enabled):
+        """Lift the 80% limit until the battery is full, then put it back."""
+        enabled = bool(enabled)
+        if _load().get("charge_limit"):
+            await self._charge_devs(LIMIT_OFF if enabled else LIMIT_ON)
+            await _modify(lambda s: s.__setitem__("charge_once", enabled))
         return await self.get_state()
+
+    async def _finish_charge_once(self):
+        settings = _load()
+        if settings.get("charge_once") and extras.battery_full():
+            decky.logger.info("battery full: 80% limit back on")
+            await self._charge_devs(LIMIT_ON)
+            await _modify(lambda s: s.__setitem__("charge_once", False))
 
     async def set_travel_mode(self, enabled):
         value = 1 if enabled else 0
@@ -634,7 +670,7 @@ class Plugin:
         rc, out = await _cmd("nmcli", "connection", action, cfg["connection"], timeout=45)
         decky.logger.info(f"nmcli connection {action} {cfg['connection']}: rc={rc} {out[-300:]}")
         _vpn["checked_at"] = 0
-        _vpn["message"] = None if rc == 0 else f"Couldn't turn the VPN {'on' if enabled else 'off'}: {out[-200:] or rc}"
+        _vpn_message(None if rc == 0 else f"Couldn't turn {'on' if enabled else 'off'}")
         if rc == 0 and enabled:
             iface = await _vpn_connection(cfg)
             if iface:
@@ -658,7 +694,7 @@ class Plugin:
         """Add (or remove) the current network's router to the networks the panel calls home."""
         _, mac = _default_gateway()
         if not mac:
-            _vpn["message"] = "Couldn't read this network's router address."
+            _vpn_message("Router not found")
             return await self.get_state()
         gateways = set(_vpn_settings(_load())["home_gateways"])
         gateways = gateways | {mac} if is_home else gateways - {mac}
@@ -667,8 +703,9 @@ class Plugin:
     async def reapply(self):
         settings = _load()
         if "charge_limit" in settings:
-            decky.logger.info(f"re-applying charge_limit={settings['charge_limit']}")
-            await self.set_charge_limit(settings["charge_limit"])
+            limit = bool(settings["charge_limit"]) and not settings.get("charge_once")
+            decky.logger.info(f"re-applying charge_limit={settings['charge_limit']} (now {'on' if limit else 'off'})")
+            await self._charge_devs(LIMIT_ON if limit else LIMIT_OFF)
         return await self.get_state()
 
     # ----- TDP -----
@@ -703,6 +740,7 @@ class Plugin:
         if game_id != self.game_id:
             self.game_id, self.game_name = game_id, str(game_name or "")
             await self._apply_tdp()
+            self._spawn(self._sync_controller("game"), "controller")
         return await self.get_state()
 
     async def set_tdp(self, watts):
@@ -711,6 +749,145 @@ class Plugin:
         await _modify(lambda s: s.setdefault("tdp_profiles", {}).setdefault(game_id, {}).__setitem__(source, watts))
         await self._apply_tdp(force=True)
         return await self.get_state()
+
+    # ----- fans -----
+
+    async def set_fans(self, change):
+        change = change or {}
+        clean = {k: bool(change[k]) for k in ("fix", "custom") if k in change}
+        if "curve" in change:
+            clean["curve"] = fans.clean_curve(change["curve"])
+        settings = await _modify(lambda s: s.setdefault("fans", {}).update(clean))
+        if "custom" in clean or "curve" in clean:
+            await _fans.apply(_fan_settings(settings))
+        return await self.get_state()
+
+    async def reset_fans(self):
+        await _fans.kick("panel", _fan_settings(_load()))
+        await self._apply_tdp(force=True)
+        return await self.get_state()
+
+    async def get_fan_tables(self):
+        """For diagnosis: the curves the kernel holds and the speeds right now."""
+        return {"tables": _fans.tables(), **_fans.readings(), "profile": _read(PLATFORM_PROFILE)}
+
+    # ----- controller -----
+
+    async def _sync_controller(self, why):
+        mode, _ = pads.mode_for(_controller_settings(_load()), self.game_id)
+        if await _pads.sync(mode, why):
+            self._schedule_lights("controller restarted")
+
+    async def set_controller(self, mode):
+        """For the running game, or the default outside games. "" = use the default in this game."""
+        game_id = self.game_id
+
+        def apply(s):
+            c = _controller_settings(s)
+            if game_id == "default":
+                if mode in pads.MODES:
+                    c["mode"] = mode
+            elif mode in pads.MODES:
+                c["games"][game_id] = mode
+            else:
+                c["games"].pop(game_id, None)
+            s["controller"] = c
+        await _modify(apply)
+        await self._sync_controller("panel")
+        return await self.get_state()
+
+    async def reconnect_controller(self):
+        mode, _ = pads.mode_for(_controller_settings(_load()), self.game_id)
+        if await _pads.reconnect(mode):
+            self._schedule_lights("controller restarted")
+        return await self.get_state()
+
+    async def _take_over_deckyplumber(self):
+        """Once DeckyPlumber is gone (or was never there): copy its choices, then switch by ourselves."""
+        if _pads.blocked() or _load().get("deckyplumber_imported"):
+            return
+        found = pads.import_deckyplumber(DECKYPLUMBER_SETTINGS)
+
+        def apply(s):
+            s["deckyplumber_imported"] = True
+            if found:
+                c = _controller_settings(s)
+                c["mode"] = found.get("mode", c["mode"])
+                c["games"] = {**found["games"], **c["games"]}
+                s["controller"] = c
+        await _modify(apply)
+        decky.logger.info(f"imported from DeckyPlumber: {found or 'nothing'}")
+
+    # ----- speaker sound -----
+
+    async def set_sound(self, ident):
+        ident = ident if ident in {p["id"] for p in _sound.profiles()} else None
+        await _modify(lambda s: s.__setitem__("sound", ident))
+        await _sound.select(ident)
+        return await self.get_state()
+
+    # ----- vibration, CPU boost, firmware switches, BIOS -----
+
+    async def _apply_vibration(self, why):
+        cfg = _load().get("vibration") or {}
+        reports = extras.vibration_reports(cfg)
+        node = _pad_node() if reports else None
+        if not node:
+            return
+        async with _light_lock:     # same interface as the lights
+            for report in reports:
+                _send(node, "feature", *report)
+        decky.logger.info(f"vibration ({why}): {cfg}")
+
+    async def set_vibration(self, change):
+        change = change or {}
+        clean = {}
+        if "strength" in change:
+            clean["strength"] = _clamp(int(change["strength"]), (0, 100))
+        await _modify(lambda s: s.setdefault("vibration", {}).update(clean))
+        await self._apply_vibration("panel")
+        return await self.get_state()
+
+    async def test_vibration(self):
+        name = await asyncio.get_running_loop().run_in_executor(None, extras.rumble_test)
+        decky.logger.info(f"vibration test through {name}")
+        return await self.get_state()
+
+    async def _apply_boost(self, why, recheck=()):
+        """Only touches CPU boost once a choice was made in the panel."""
+        choice = _load().get("cpu_boost")
+        if choice not in extras.BOOST_CHOICES or not os.path.exists(extras.BOOST):
+            return
+        loop = asyncio.get_running_loop()
+        for delay in (0, *recheck):
+            await asyncio.sleep(delay)
+            on = extras.boost_wanted(choice, _source())
+            if (_read(extras.BOOST) == "1") != on:
+                await loop.run_in_executor(None, extras.set_boost, on)
+                decky.logger.info(f"CPU boost {'on' if on else 'off'} ({why})")
+            elif not on and recheck:
+                await loop.run_in_executor(None, extras.resend_cap)
+
+    async def set_cpu_boost(self, choice):
+        if choice in extras.BOOST_CHOICES:
+            await _modify(lambda s: s.__setitem__("cpu_boost", choice))
+            await self._apply_boost("panel")
+        return await self.get_state()
+
+    async def set_firmware(self, name, enabled):
+        extras.set_firmware_toggle(name, bool(enabled))
+        decky.logger.info(f"{name} {'on' if enabled else 'off'}")
+        return await self.get_state()
+
+    async def check_bios(self):
+        _bios["result"] = await extras.check_bios()
+        return await self.get_state()
+
+    async def _record_health(self):
+        new = extras.add_health(_load().get("battery_health") or [], time.strftime("%Y-%m-%d"),
+                                extras.battery_health())
+        if new is not None:
+            await _modify(lambda s: s.__setitem__("battery_health", new))
 
     # ----- lights -----
 
@@ -748,6 +925,7 @@ class Plugin:
         async def later():
             await asyncio.sleep(delay)
             await self._apply_lights(why)
+            await self._apply_vibration(why)
         Plugin.light_task = asyncio.get_running_loop().create_task(later())
 
     async def set_lights(self, change):
@@ -766,8 +944,42 @@ class Plugin:
         self._schedule_lights("wake, from Steam")
         return await self.get_state()
 
+    async def _after_wake(self):
+        """What the firmware forgets or gets wrong in sleep, apart from the lights."""
+        _fans.woke()
+        await asyncio.sleep(WAKE_SETTLE)
+        cfg = _fan_settings(_load())
+        decky.logger.info(f"fans after waking: {_fans.readings()}")
+        if cfg["fix"] or cfg["custom"]:
+            await _fans.kick("wake", cfg)
+        await self._apply_tdp(force=True)
+        await self._apply_boost("wake")
+        await self._sync_controller("wake")
+        for delay in (10, 30):
+            await asyncio.sleep(delay)
+            decky.logger.info(f"fans {delay} s later: {_fans.readings()}")
+
+    async def _tick(self, count):
+        settings = _load()
+        if await _fans.tick(_fan_settings(settings)):
+            await self._apply_tdp(force=True)
+        await _sound.tick(settings.get("sound"))
+        if _pads.pad_went_away():
+            await asyncio.sleep(0.5)
+            await self._sync_controller("a virtual controller went away")
+        if not _pads.blocked() and not settings.get("deckyplumber_imported"):
+            await self._take_over_deckyplumber()
+            await self._sync_controller("DeckyPlumber is gone")
+        if count % 30 == 0:
+            await self._finish_charge_once()
+            await self._apply_boost("check")
+        if count % 1800 == 0:
+            await self._record_health()
+
     async def _watch(self):
-        """Every 2 s: follow AC/battery for TDP, and re-send the lights after a wake or a new controller probe."""
+        """Every 2 s: follow AC/battery for TDP, re-send what gets lost after a wake or a new controller
+        probe, and let the x20cc modules look after their hardware."""
+        count = 0
         last = _source()
         asleep = _asleep_seconds()
         pad = _pad_instance()
@@ -779,11 +991,15 @@ class Plugin:
                     last = current
                     decky.logger.info(f"power source -> {current}")
                     await self._apply_tdp()
+                    self._spawn(self._apply_boost("power source", recheck=(1, 10)), "CPU boost")
                 now_asleep = _asleep_seconds()
                 # The gap only grows while suspended, so any growth is a real sleep; 5 s missed short naps.
                 if now_asleep - asleep > 1:
                     decky.logger.info(f"woke after {now_asleep - asleep:.0f} s asleep")
                     self._schedule_lights("wake")
+                    if Plugin.wake_task and not Plugin.wake_task.done():
+                        Plugin.wake_task.cancel()
+                    Plugin.wake_task = self._spawn(self._after_wake(), "after waking")
                 asleep = now_asleep
                 now_pad = _pad_instance()
                 if now_pad != pad:
@@ -791,6 +1007,8 @@ class Plugin:
                     if now_pad:
                         decky.logger.info("controller probed again")
                         self._schedule_lights("controller probed")
+                await self._tick(count)
+                count += 1
             except Exception as e:
                 decky.logger.error(f"watch: {e}")
 
@@ -831,9 +1049,17 @@ class Plugin:
             await self._apply_lights("start")
         except Exception as e:
             decky.logger.error(f"lights at start failed: {e}")
+        for what, job in (("fans", _fans.apply(_fan_settings(_load()))), ("vibration", self._apply_vibration("start")),
+                          ("CPU boost", self._apply_boost("start")), ("DeckyPlumber import", self._take_over_deckyplumber()),
+                          ("controller", self._sync_controller("start"))):
+            try:
+                await job
+            except Exception as e:
+                decky.logger.error(f"{what} at start failed: {e}")
         Plugin.ac_task = asyncio.get_event_loop().create_task(self._watch())
 
     async def _unload(self):
-        for task in (Plugin.ac_task, Plugin.light_task):
+        for task in (Plugin.ac_task, Plugin.light_task, *Plugin.tasks):
             if task:
                 task.cancel()
+        await _sound.stop()
