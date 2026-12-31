@@ -40,7 +40,8 @@ with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         with open(os.path.join(root, rel), "rb") as f:
             z.writestr(info, f.read())
 
-digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+with open(zip_path, "rb") as f:
+    digest = hashlib.sha256(f.read()).hexdigest()
 with open(zip_path + ".sha256", "w") as f:
     f.write(f"{digest}  {NAME}.zip\n")
 print(f"{zip_path}\nsha256 {digest}")

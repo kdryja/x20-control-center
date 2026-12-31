@@ -10,9 +10,13 @@
       "root",
       "battery",
       "tdp",
-      "rgb"
+      "rgb",
+      "fans",
+      "controller",
+      "vpn",
+      "rog-ally"
     ],
-    "description": "Charge limit (80% or full), Travel Mode, per-game TDP and controller type, fans, speaker sound, vibration and lights for the ROG Xbox Ally X20",
+    "description": "All-in-one control center for the ROG Xbox Ally X20 on Linux: per-game TDP, 80% charge limit, Travel Mode, Aura RGB & Xbox LED, fans, InputPlumber controller, vibration, speaker sound & WireGuard VPN",
     "image": ""
   }
 }

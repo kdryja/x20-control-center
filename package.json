@@ -1,7 +1,7 @@
 {
   "name": "x20-control-center",
   "version": "0.7.0",
-  "description": "Charge limit, Travel Mode, per-game TDP and controller type, fans, speaker sound, lights and a home VPN switch for the ROG Xbox Ally X20",
+  "description": "All-in-one Decky Loader control center for the ROG Xbox Ally X20 on Linux: per-game TDP, 80% charge limit, Travel Mode, Aura RGB & Xbox LED, fans, InputPlumber controller, vibration, speaker sound & WireGuard VPN",
   "type": "module",
   "license": "MIT"
 }
