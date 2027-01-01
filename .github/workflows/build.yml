@@ -44,6 +44,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,6 +61,11 @@ jobs:
 
       - name: Build the ZIP
         run: python3 tools/build_zip.py
+
+      - name: Attest the ZIP
+        uses: actions/attest@v4
+        with:
+          subject-path: build/x20-control-center.zip
 
       - name: Write the release notes
         run: |
