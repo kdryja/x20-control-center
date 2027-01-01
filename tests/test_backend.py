@@ -323,6 +323,147 @@ class ChargeOnce(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class TdpModes(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.profile = "balanced"
+        self.choices = "quiet balanced performance"
+        self.source = "battery"
+        self.has_dbg = True
+        os.makedirs(os.path.dirname(main.SETTINGS), exist_ok=True)
+        main._save({})
+        self.plugin = main.Plugin()
+        self.plugin.game_id = "default"
+        self.plugin.game_name = ""
+        self.plugin.applied = None
+        self.plugin.ftbl3_active = False
+        self.plugin.tdp_limits = None
+
+        def fake_read(path, default=None):
+            if path == main.PLATFORM_PROFILE:
+                return self.profile
+            if path == f"{main.PLATFORM_PROFILE}_choices":
+                return self.choices
+            if path == main.AC_ONLINE:
+                return "1" if self.source == "ac" else "0"
+            return default
+
+        def fake_write(path, value):
+            if path == main.PLATFORM_PROFILE:
+                self.profile = str(value)
+                self.events.append(("profile", str(value)))
+            else:
+                self.events.append(("write", os.path.basename(os.path.dirname(path)), value))
+
+        def fake_devs(dev_id, value):
+            self.events.append(("devs", dev_id, value))
+            return "1"
+
+        async def fake_fans_apply(cfg):
+            self.events.append(("fans_apply", cfg["custom"]))
+
+        orig_isdir = os.path.isdir
+        real_sleep = asyncio.sleep
+        for p in (
+            mock.patch.object(main, "_read", fake_read),
+            mock.patch.object(main, "_write", fake_write),
+            mock.patch.object(main, "_devs", fake_devs),
+            mock.patch.object(main, "_tdp_supported", lambda: True),
+            mock.patch.object(main, "_range", lambda a: main.FALLBACK_RANGES[a]),
+            mock.patch.object(main.os.path, "isdir", lambda path: self.has_dbg if path == main.DBG else orig_isdir(path)),
+            mock.patch.object(main._fans, "apply", fake_fans_apply),
+            mock.patch.object(main.Plugin, "get_state", mock.AsyncMock(return_value={})),
+            mock.patch.object(main.asyncio, "sleep", lambda s: real_sleep(0)),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def go(self, coro):
+        with mock.patch.object(main, "_wmi_lock", asyncio.Lock()), \
+             mock.patch.object(main, "_settings_lock", asyncio.Lock()), \
+             mock.patch.object(main, "_tdp_lock", asyncio.Lock()):
+            return run(coro)
+
+    def test_slider_debugfs_uses_ftbl3_and_mpmd_flat(self):
+        self.go(self.plugin.set_tdp(20))
+        self.assertEqual(self.events, [
+            ("devs", main.THERMAL_DEV, main.THERMAL_MANUAL),
+            ("devs", main.PPT_DEVS[main.FPPT], main.PPT_MPMD | 20),
+            ("devs", main.PPT_DEVS[main.SPPT], main.PPT_MPMD | 20),
+            ("devs", main.PPT_DEVS[main.SPL], main.PPT_MPMD | 20),
+        ])
+        self.assertTrue(self.plugin.ftbl3_active)
+        self.assertEqual(self.plugin.tdp_limits, {main.SPL: 20, main.SPPT: 20, main.FPPT: 20})
+
+        # Subsequent move on same source skips THERMAL_DEV and allows flat 7 W below 13/19 floors.
+        self.events.clear()
+        self.go(self.plugin.set_tdp(7))
+        self.assertEqual(self.events, [
+            ("devs", main.PPT_DEVS[main.FPPT], main.PPT_MPMD | 7),
+            ("devs", main.PPT_DEVS[main.SPPT], main.PPT_MPMD | 7),
+            ("devs", main.PPT_DEVS[main.SPL], main.PPT_MPMD | 7),
+        ])
+
+    def test_slider_from_quiet_resets_pmf_to_balanced_before_ftbl3(self):
+        self.profile = "quiet"
+        self.go(self.plugin.set_tdp(25))
+        self.assertEqual(self.events[:2], [
+            ("profile", "balanced"),
+            ("devs", main.THERMAL_DEV, main.THERMAL_MANUAL),
+        ])
+
+    def test_slider_with_custom_fans_reapplies_curve_after_ftbl3(self):
+        main._save({"fans": {"custom": True}})
+        self.go(self.plugin._apply_tdp(force=True, reset_ec=True))
+        self.assertEqual(self.events[:3], [
+            ("devs", main.THERMAL_DEV, main.THERMAL_MANUAL),
+            ("fans_apply", True),
+            ("devs", main.PPT_DEVS[main.FPPT], main.PPT_MPMD | main.BATTERY_DEFAULT_TDP),
+        ])
+
+        # Disabling custom fans hands FTBL back to asus-wmi, so set_fans re-enters FTBL=3.
+        self.events.clear()
+        self.go(self.plugin.set_fans({"custom": False}))
+        self.assertEqual(self.events[0], ("fans_apply", False))
+        self.assertIn(("devs", main.THERMAL_DEV, main.THERMAL_MANUAL), self.events)
+
+    def test_slider_without_debugfs_sets_profile_before_armoury_and_handles_low_power(self):
+        self.has_dbg = False
+        self.choices = "low-power balanced performance"
+        self.go(self.plugin.set_tdp(10))
+        self.assertEqual(self.events, [
+            ("profile", "low-power"),
+            ("write", main.FPPT, 19),
+            ("write", main.SPPT, 13),
+            ("write", main.SPL, 10),
+        ])
+        self.assertFalse(self.plugin.ftbl3_active)
+
+    def test_profiles_mode_and_off_handback(self):
+        self.go(self.plugin.set_tdp(22))
+        self.events.clear()
+        self.go(self.plugin.set_tdp_mode("profiles"))
+        self.assertEqual(self.events, [("profile", "balanced")])
+        self.assertFalse(self.plugin.ftbl3_active)
+
+        self.events.clear()
+        self.choices = "low-power balanced performance"
+        self.go(self.plugin.set_power_profile("quiet"))
+        self.assertEqual(self.events, [("profile", "low-power")])
+
+        # Back to slider, then off: off hands EC back to platform_profile and ignores future applies.
+        self.go(self.plugin.set_tdp_mode("slider"))
+        self.assertTrue(self.plugin.ftbl3_active)
+        self.events.clear()
+        self.go(self.plugin.set_tdp_mode("off"))
+        self.assertEqual(self.events, [("profile", "balanced")])
+        self.assertFalse(self.plugin.ftbl3_active)
+
+        self.events.clear()
+        self.go(self.plugin._apply_tdp(force=True, reset_ec=True))
+        self.assertEqual(self.events, [])
+
+
 class State(unittest.TestCase):
     def test_get_state_without_hardware(self):
         main._save({})
@@ -330,6 +471,8 @@ class State(unittest.TestCase):
         json.dumps(state)
         for key in ("fans", "controller", "sound", "vibration", "cpu_boost", "firmware", "bios", "health", "tdp"):
             self.assertIn(key, state)
+        self.assertEqual(state["tdp"]["mode"], "slider")
+        self.assertEqual(state["tdp"]["profile"], "balanced")
 
 
 if __name__ == "__main__":

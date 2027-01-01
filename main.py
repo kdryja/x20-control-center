@@ -10,10 +10,18 @@ Findings on BIOS RC74XA.303 (2026-11-21), judged by charging behaviour:
 * Travel Mode (Armoury Crate's 65 W charging cap) is WMI 0x00090034: DEVS writes
   EC bit TRED (1/0), DSTS reads TRSA. Found by diffing Windows reads with Travel
   Mode on/off/on. The EC keeps it across reboots.
-* TDP goes through asus-armoury (ppt_pl1_spl / ppt_pl2_sppt / ppt_pl3_fppt), the
-  same way SimpleDeckyTDP does it: all three get the chosen value, clamped to
-  each attribute's firmware range. Platform profile follows the TDP
-  (quiet < 13 W, balanced < 20 W, performance otherwise).
+* TDP (0.8.0): on BIOS RC74XA.303, standard asus-armoury writes (MPMD=0) are ignored by the EC
+  while FTBL is in {0, 1, 2} and fans are automatic (FMAE=0) — every slider simply switched
+  platform_profile at 13/20 W and ran ASUS's fixed presets (Silent ~14 W, Balanced 26->21->17 W,
+  Turbo 36->30->25 W on battery). Two EC modes actually enforce custom limits (measured 2027-01-01):
+    1. FTBL=3 + MPMD=1 via debugfs: DEVS(0x00120075, 3) then DEVS(0x001200C1/A0/A3, 0x10000 | W).
+       Enforces flat SPL=SPPT=FPPT from 7 to 35 W (no boost, even below armoury's 13/19 W floors)
+       while keeping firmware automatic fan control (and also works with a custom fan curve).
+    2. FMAE=1 + MPMD=0 via standard sysfs: enabling a custom fan curve (pwm1_enable=1 -> 0x00110024)
+       makes normal asus-armoury writes apply in any profile (Armoury Crate Manual Mode).
+  The plugin offers three TDP modes: Slider (flat TDP via FTBL=3 + MPMD=1, falling back to
+  platform_profile-first asus-armoury without debugfs), Profiles (built-in Silent/Balanced/Turbo),
+  and Off (leave TDP alone).
 * Stick rings use the controller's own Aura static effect, like Armoury Crate, g-helper and hhd:
   feature 5a b3 00 00 R G B 00 00 (zone 0 = all, effect 0 = static, colour already scaled by
   brightness), then 5a b5 (set), plus 5a b4 (apply) at start and after a wake. Not hid-asus-ally's
@@ -75,12 +83,18 @@ CHARGE_DEV = 0x00120057
 LIMIT_ON = (0xD0, 0x50)   # 0x80|80, then plain 80
 LIMIT_OFF = (0x64,)       # 100 = no limit
 TRAVEL_DEV = 0x00090034
+THERMAL_DEV = 0x00120075
+THERMAL_MANUAL = 3        # EC0.FTBL = 3: honors MPMD=1 PPT writes with firmware auto fans
+PPT_MPMD = 0x00010000     # bit 16 -> EC0.MPMD = 1
 BAT = "/sys/class/power_supply/BAT1"
 AC_ONLINE = "/sys/class/power_supply/ACAD/online"
 ARMOURY = "/sys/class/firmware-attributes/asus-armoury/attributes"
 SPL, SPPT, FPPT = "ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"
+PPT_DEVS = {FPPT: 0x001200C1, SPPT: 0x001200A0, SPL: 0x001200A3}
 FALLBACK_RANGES = {SPL: (7, 35), SPPT: (13, 45), FPPT: (19, 55)}   # RC74XA.303
 PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
+TDP_MODES = ("slider", "profiles", "off")
+POWER_PROFILES = ("quiet", "balanced", "performance")
 BATTERY_DEFAULT_TDP = 15
 SETTINGS = os.path.join(os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/x20-control-center"), "settings.json")
 OLD_SETTINGS = os.path.join(os.path.dirname(os.path.dirname(SETTINGS)), "x20-power", "settings.json")
@@ -195,7 +209,9 @@ def _apu_watts():
 # ---------- TDP ----------
 
 def _tdp_supported():
-    return all(os.path.exists(f"{ARMOURY}/{a}/current_value") for a in (SPL, SPPT, FPPT))
+    return (os.path.isdir(DBG)
+            or os.path.exists(PLATFORM_PROFILE)
+            or all(os.path.exists(f"{ARMOURY}/{a}/current_value") for a in (SPL, SPPT, FPPT)))
 
 
 def _range(attr):
@@ -212,10 +228,32 @@ def _source():
     return "ac" if _read(AC_ONLINE) == "1" else "battery"
 
 
-def _platform_profile_for(tdp):
+def _sys_profile(name):
     choices = (_read(f"{PLATFORM_PROFILE}_choices", "") or "").split()
-    want = "quiet" if tdp < 13 else "balanced" if tdp < 20 else "performance"
-    return want if want in choices else None
+    if name == "quiet":
+        return "quiet" if "quiet" in choices else "low-power" if "low-power" in choices else None
+    return name if name in choices else None
+
+
+def _platform_profile_for(tdp):
+    return _sys_profile("quiet" if tdp < 13 else "balanced" if tdp < 20 else "performance")
+
+
+def _tdp_mode(settings):
+    mode = settings.get("tdp_mode", "slider")
+    return mode if mode in TDP_MODES else "slider"
+
+
+def _power_profile_for(settings, game_id, source):
+    """Returns (profile_key, game_has_own_value)."""
+    profiles = settings.get("power_profiles", {})
+    own = profiles.get(game_id, {}).get(source)
+    if own in POWER_PROFILES:
+        return own, game_id != "default"
+    default = profiles.get("default", {}).get(source)
+    if default in POWER_PROFILES:
+        return default, False
+    return ("performance" if source == "ac" else "balanced"), False
 
 
 def _tdp_for(settings, game_id, source):
@@ -553,6 +591,8 @@ class Plugin:
     game_id = "default"
     game_name = ""
     applied = None
+    ftbl3_active = False
+    tdp_limits = None
     ac_task = None
     light_task = None
     wake_task = None
@@ -579,7 +619,9 @@ class Plugin:
         async with _wmi_lock:
             travel = _travel_mode()
         source = _source()
-        tdp, own = _tdp_for(settings, self.game_id, source)
+        tdp_mode = _tdp_mode(settings)
+        tdp, tdp_own = _tdp_for(settings, self.game_id, source)
+        prof, prof_own = _power_profile_for(settings, self.game_id, source)
         spl_lo, spl_hi = _range(SPL)
         rings, xbox, power = _lights(settings)
         fan_cfg = _fan_settings(settings)
@@ -615,14 +657,17 @@ class Plugin:
             "charger_w": _charger_watts(),
             "tdp": {
                 "supported": _tdp_supported(),
+                "mode": tdp_mode,
                 "game_id": self.game_id,
                 "game_name": self.game_name,
                 "source": source,
                 "value": tdp,
-                "own": own,
+                "profile": prof,
+                "own": tdp_own if tdp_mode == "slider" else prof_own,
                 "min": spl_lo,
                 "max": spl_hi,
-                "limits": {a: _int(f"{ARMOURY}/{a}/current_value") for a in (SPL, SPPT, FPPT)},
+                "limits": dict(self.tdp_limits) if self.tdp_limits else {a: _int(f"{ARMOURY}/{a}/current_value") for a in (SPL, SPPT, FPPT)},
+                "flat": self.ftbl3_active,
                 "platform_profile": _read(PLATFORM_PROFILE),
                 "apu_w": _apu_watts(),
             },
@@ -710,26 +755,104 @@ class Plugin:
 
     # ----- TDP -----
 
-    async def _apply_tdp(self, force=False):
+    async def _apply_tdp(self, force=False, reset_ec=False):
         if not _tdp_supported():
             return
+        settings = _load()
+        mode = _tdp_mode(settings)
+        if mode == "off":
+            self.applied = ("off",)
+            return
         source = _source()
-        tdp, _ = _tdp_for(_load(), self.game_id, source)
-        key = (tdp, source, self.game_id)
-        if not force and key == self.applied:
+        fan_cfg = _fan_settings(settings)
+        if mode == "profiles":
+            prof, _ = _power_profile_for(settings, self.game_id, source)
+            key = ("profiles", prof, source, self.game_id)
+            if not force and not reset_ec and key == self.applied:
+                return
+            async with _tdp_lock:
+                sys_prof = _sys_profile(prof)
+                if not sys_prof:
+                    decky.logger.error(f"power profile {prof!r} not in platform_profile_choices")
+                    return
+                try:
+                    _write(PLATFORM_PROFILE, sys_prof)
+                    self.ftbl3_active = False
+                    self.tdp_limits = None
+                    if fan_cfg["custom"]:
+                        await asyncio.sleep(0.2)
+                        await _fans.apply(fan_cfg)
+                        if os.path.isdir(DBG):
+                            # With FMAE=1 and FTBL in {0,1,2}, MPMD=1 makes the EC follow the
+                            # built-in profile rather than stale SOLH/SPTH/FPTH values.
+                            async with _wmi_lock:
+                                _devs(PPT_DEVS[SPL], PPT_MPMD | _range(SPL)[1])
+                except OSError as e:
+                    decky.logger.error(f"power profile {prof} failed: {e}")
+                    return
+                self.applied = key
+                decky.logger.info(
+                    f"power profile {prof} ({sys_prof}, {source}, game {self.game_id} {self.game_name!r})")
+            return
+
+        tdp, _ = _tdp_for(settings, self.game_id, source)
+        key = ("slider", tdp, source, self.game_id)
+        if not force and not reset_ec and key == self.applied:
             return
         async with _tdp_lock:
+            prev_source = self.applied[2] if isinstance(self.applied, tuple) and len(self.applied) >= 3 else None
+            need_ec_mode = reset_ec or not self.ftbl3_active or prev_source != source
+            if os.path.isdir(DBG):
+                # Primary X20 path: FTBL=3 + MPMD=1 enforces flat SPL=SPPT=FPPT=tdp (7-35 W)
+                # with firmware auto fans (and also works with a custom fan curve).
+                try:
+                    if need_ec_mode:
+                        if _read(PLATFORM_PROFILE) in ("quiet", "low-power"):
+                            bal = _sys_profile("balanced")
+                            if bal:
+                                _write(PLATFORM_PROFILE, bal)
+                                await asyncio.sleep(0.2)
+                        async with _wmi_lock:
+                            _devs(THERMAL_DEV, THERMAL_MANUAL)
+                        await asyncio.sleep(0.1)
+                        if fan_cfg["custom"]:
+                            await _fans.apply(fan_cfg)
+                            await asyncio.sleep(0.1)
+                    for attr in (FPPT, SPPT, SPL):
+                        async with _wmi_lock:
+                            _devs(PPT_DEVS[attr], PPT_MPMD | tdp)
+                        await asyncio.sleep(0.1)
+                except OSError as e:
+                    decky.logger.error(f"TDP {tdp} W (EC manual) failed: {e}")
+                    self.ftbl3_active = False
+                    return
+                self.ftbl3_active = True
+                self.tdp_limits = {SPL: tdp, SPPT: tdp, FPPT: tdp}
+                self.applied = key
+                decky.logger.info(
+                    f"TDP {tdp} W flat ({source}, game {self.game_id} {self.game_name!r}): "
+                    f"FTBL=3 MPMD=1 {tdp}/{tdp}/{tdp} W")
+                return
+
+            # Fallback without debugfs: platform_profile first (so it doesn't clobber PPT),
+            # then custom fan curve if enabled, then asus-armoury attributes.
             values = {a: _clamp(tdp, _range(a)) for a in (SPL, SPPT, FPPT)}
             profile = _platform_profile_for(tdp)
             try:
+                if profile and _read(PLATFORM_PROFILE) != profile:
+                    _write(PLATFORM_PROFILE, profile)
+                    await asyncio.sleep(0.5)
+                    if fan_cfg["custom"]:
+                        await _fans.apply(fan_cfg)
+                        await asyncio.sleep(0.1)
                 for attr in (FPPT, SPPT, SPL):
                     _write(f"{ARMOURY}/{attr}/current_value", values[attr])
                     await asyncio.sleep(0.1)
-                if profile and _read(PLATFORM_PROFILE) != profile:
-                    _write(PLATFORM_PROFILE, profile)
             except OSError as e:
                 decky.logger.error(f"TDP {tdp} W failed: {e}")
                 return
+            self.ftbl3_active = False
+            self.tdp_limits = values
             self.applied = key
             decky.logger.info(
                 f"TDP {tdp} W ({source}, game {self.game_id} {self.game_name!r}): "
@@ -750,6 +873,40 @@ class Plugin:
         await self._apply_tdp(force=True)
         return await self.get_state()
 
+    async def set_tdp_mode(self, mode):
+        if mode not in TDP_MODES:
+            return await self.get_state()
+        was_ftbl3 = self.ftbl3_active
+        settings = await _modify(lambda s: s.__setitem__("tdp_mode", mode))
+        if mode == "off":
+            async with _tdp_lock:
+                self.applied = ("off",)
+                self.ftbl3_active = False
+                self.tdp_limits = None
+                if was_ftbl3:
+                    cur = _read(PLATFORM_PROFILE) or _sys_profile("balanced")
+                    if cur:
+                        try:
+                            _write(PLATFORM_PROFILE, cur)
+                        except OSError as e:
+                            decky.logger.error(f"TDP handback failed: {e}")
+                    fan_cfg = _fan_settings(settings)
+                    if fan_cfg["custom"]:
+                        await asyncio.sleep(0.2)
+                        await _fans.apply(fan_cfg)
+            decky.logger.info("TDP mode -> off")
+        else:
+            await self._apply_tdp(force=True, reset_ec=True)
+        return await self.get_state()
+
+    async def set_power_profile(self, profile):
+        if profile not in POWER_PROFILES:
+            return await self.get_state()
+        game_id, source = self.game_id, _source()
+        await _modify(lambda s: s.setdefault("power_profiles", {}).setdefault(game_id, {}).__setitem__(source, profile))
+        await self._apply_tdp(force=True, reset_ec=True)
+        return await self.get_state()
+
     # ----- fans -----
 
     async def set_fans(self, change):
@@ -760,11 +917,13 @@ class Plugin:
         settings = await _modify(lambda s: s.setdefault("fans", {}).update(clean))
         if "custom" in clean or "curve" in clean:
             await _fans.apply(_fan_settings(settings))
+        if "custom" in clean:
+            await self._apply_tdp(force=True, reset_ec=not clean["custom"])
         return await self.get_state()
 
     async def reset_fans(self):
         await _fans.kick("panel", _fan_settings(_load()))
-        await self._apply_tdp(force=True)
+        await self._apply_tdp(force=True, reset_ec=True)
         return await self.get_state()
 
     async def get_fan_tables(self):
@@ -940,7 +1099,7 @@ class Plugin:
 
     async def resume(self):
         await self.reapply()
-        await self._apply_tdp(force=True)
+        await self._apply_tdp(force=True, reset_ec=True)
         self._schedule_lights("wake, from Steam")
         return await self.get_state()
 
@@ -952,7 +1111,7 @@ class Plugin:
         decky.logger.info(f"fans after waking: {_fans.readings()}")
         if cfg["fix"] or cfg["custom"]:
             await _fans.kick("wake", cfg)
-        await self._apply_tdp(force=True)
+        await self._apply_tdp(force=True, reset_ec=True)
         await self._apply_boost("wake")
         await self._sync_controller("wake")
         for delay in (10, 30):
@@ -962,7 +1121,7 @@ class Plugin:
     async def _tick(self, count):
         settings = _load()
         if await _fans.tick(_fan_settings(settings)):
-            await self._apply_tdp(force=True)
+            await self._apply_tdp(force=True, reset_ec=True)
         await _sound.tick(settings.get("sound"))
         if _pads.pad_went_away():
             await asyncio.sleep(0.5)
@@ -1042,16 +1201,12 @@ class Plugin:
         except Exception as e:   # keep the loader running if debugfs is missing
             decky.logger.error(f"re-apply at start failed: {e}")
         try:
-            await self._apply_tdp(force=True)
-        except Exception as e:
-            decky.logger.error(f"TDP at start failed: {e}")
-        try:
             await self._apply_lights("start")
         except Exception as e:
             decky.logger.error(f"lights at start failed: {e}")
-        for what, job in (("fans", _fans.apply(_fan_settings(_load()))), ("vibration", self._apply_vibration("start")),
-                          ("CPU boost", self._apply_boost("start")), ("DeckyPlumber import", self._take_over_deckyplumber()),
-                          ("controller", self._sync_controller("start"))):
+        for what, job in (("fans", _fans.apply(_fan_settings(_load()))), ("TDP", self._apply_tdp(force=True, reset_ec=True)),
+                          ("vibration", self._apply_vibration("start")), ("CPU boost", self._apply_boost("start")),
+                          ("DeckyPlumber import", self._take_over_deckyplumber()), ("controller", self._sync_controller("start"))):
             try:
                 await job
             except Exception as e:

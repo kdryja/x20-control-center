@@ -24,6 +24,8 @@ const setChargeLimit = callable("set_charge_limit");
 const setTravelMode = callable("set_travel_mode");
 const setGame = callable("set_game");
 const setTdp = callable("set_tdp");
+const setTdpMode = callable("set_tdp_mode");
+const setPowerProfile = callable("set_power_profile");
 const resume = callable("resume");
 const setLights = callable("set_lights");
 const setVpn = callable("set_vpn");
@@ -77,9 +79,25 @@ function tdpContext(t) {
     return `${who} · ${where}${own}`;
 }
 
+const TDP_MODE_OPTIONS = [
+    { data: "slider", label: "Slider" },
+    { data: "profiles", label: "Profiles" },
+    { data: "off", label: "Off" },
+];
+const POWER_PROFILE_OPTIONS = [
+    { data: "quiet", label: "Silent" },
+    { data: "balanced", label: "Balanced" },
+    { data: "performance", label: "Turbo" },
+];
+const PROFILE_LABELS = { quiet: "Silent", "low-power": "Silent", balanced: "Balanced", performance: "Turbo" };
+
 function limitsLine(t) {
     const l = t.limits || {};
     const apu = t.apu_w == null ? "" : ` · APU ${t.apu_w} W`;
+    if (t.mode === "profiles") {
+        return `${PROFILE_LABELS[t.platform_profile] || PROFILE_LABELS[t.profile] || t.profile}${apu}`;
+    }
+    if (t.flat) return `${l.ppt_pl1_spl} W flat${apu}`;
     return `${l.ppt_pl1_spl} / ${l.ppt_pl2_sppt} / ${l.ppt_pl3_fppt} W${apu}`;
 }
 
@@ -254,22 +272,40 @@ function Content() {
     const [strengthDraft, onStrength] = slider((v) => setVibration({ strength: v }));
 
     const t = st && st.tdp;
+    const tdpMode = (t && t.mode) || "slider";
     const tdpSection = t && t.supported
         ? h(DFL.PanelSection, { title: "TDP" },
-            h(DFL.PanelSectionRow, null,
-                h(DFL.SliderField, {
-                    label: "TDP",
-                    description: tdpContext(t),
-                    value: tdpDraft ?? t.value,
-                    min: t.min,
-                    max: t.max,
-                    step: 1,
-                    showValue: true,
-                    valueSuffix: " W",
-                    onChange: onTdp,
-                })),
-            h(DFL.PanelSectionRow, null,
-                h(DFL.Field, { label: "Limits", focusable: true }, limitsLine(t))))
+            row("tdp-mode", h(DFL.DropdownItem, {
+                label: "Mode",
+                description: tdpMode === "off" && t.apu_w != null ? `APU ${t.apu_w} W` : null,
+                rgOptions: TDP_MODE_OPTIONS,
+                selectedOption: tdpMode,
+                disabled: busy,
+                onChange: (opt) => run(setTdpMode)(opt.data),
+            })),
+            tdpMode === "slider" ? row("tdp-slider", h(DFL.SliderField, {
+                label: "TDP",
+                description: tdpContext(t),
+                value: tdpDraft ?? t.value,
+                min: t.min,
+                max: t.max,
+                step: 1,
+                showValue: true,
+                valueSuffix: " W",
+                onChange: onTdp,
+            })) : null,
+            tdpMode === "profiles" ? row("tdp-profile", h(DFL.DropdownItem, {
+                label: "Profile",
+                description: tdpContext(t),
+                rgOptions: POWER_PROFILE_OPTIONS,
+                selectedOption: t.profile || "balanced",
+                disabled: busy,
+                onChange: (opt) => run(setPowerProfile)(opt.data),
+            })) : null,
+            tdpMode !== "off" ? row("tdp-now", h(DFL.Field, {
+                label: tdpMode === "slider" ? "Limits" : "Now",
+                focusable: true,
+            }, limitsLine(t))) : null)
         : null;
 
     const lt = st && st.lights;

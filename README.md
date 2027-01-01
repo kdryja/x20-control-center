@@ -17,7 +17,7 @@ Replaces `SimpleDeckyTDP`, `HueSync`, and `DeckyPlumber` (type switching) in one
 
 ## Features
 
-- **Per-game TDP** — Separate battery and charger limits (`7–35 W` SPL / `13–45 W` SPPT / `19–55 W` FPPT via `asus-armoury`), applied automatically when switching games, plugging/unplugging, or waking from sleep.
+- **Per-game TDP (Flat Slider, Profiles, or Off)** — Separate battery and charger limits (`7–35 W` flat with zero boost via the X20 EC's `FTBL=3 + MPMD=1` mode, keeping firmware auto fans), built-in ASUS profiles (`Silent` / `Balanced` / `Turbo`), or `Off` to hand TDP to another tool; applied automatically when switching games, plugging/unplugging, or waking from sleep.
 - **Working 80% charge limit** — Fixes the broken standard Linux `charge_control_end_threshold` on the X20 using the EC's bit-7 apply sequence (`0x00120057`), plus **Charge to 100% once** and daily battery health history.
 - **Travel Mode** — Toggles Armoury Crate's 65 W charging cap (`0x00090034`) directly from Linux (stops 100 W charger connect/disconnect loops).
 - **Lights (Stick Rings + Xbox Button)** — Full Aura stick-ring control (static, breathing, strobe, colour cycle, rainbow, brightness, speed, direction), green Xbox button LED (on/off, 3 brightness levels, breathing), and Armoury Crate's **Pulse while asleep on charger** toggle.
@@ -80,8 +80,7 @@ Up to `v0.2.x`, this plugin was called **X20 Power**. X20 Control Center install
 ## Requirements
 
 - **Decky Loader 3.x** (runs with `"flags": ["root"]`).
-- **TDP & firmware switches:** Kernel with `asus-armoury` (`/sys/class/firmware-attributes/asus-armoury/`).
-- **80% charge limit & Travel Mode:** `asus-nb-wmi` with debugfs enabled (`CONFIG_DEBUG_FS=y`, `/sys/kernel/debug/asus-nb-wmi/`).
+- **TDP, 80% charge limit & Travel Mode:** `asus-nb-wmi` with debugfs enabled (`CONFIG_DEBUG_FS=y`, `/sys/kernel/debug/asus-nb-wmi/`), plus `asus-armoury` (`/sys/class/firmware-attributes/asus-armoury/`) for firmware toggles and debugfs-free fallback.
 - **Lights:** `hid-asus-ally` (`linux-ogc` kernel, or mainline once upstreamed) and controller HID interface `0b05:1b4c`.
 - **Fans:** `asus_custom_fan_curve` (part of `asus-wmi`).
 - **Controller switching:** [InputPlumber](https://github.com/ShadowBlip/InputPlumber) over D-Bus.
@@ -95,7 +94,7 @@ Up to `v0.2.x`, this plugin was called **X20 Power**. X20 Control Center install
 |---|---|
 | **Charge limit (80% / off)** | Yes — holds at 80% (including overnight on charger) and resumes charging when turned off. Holding across a full reboot isn't confirmed yet. |
 | **Travel Mode** | Yes — stops 1 Hz connect/disconnect charging loops on a 100 W charger behind a dock. Exact 65 W ceiling hasn't been watt-metered. |
-| **TDP** | Yes — verified by APU power draw in *Hades II* (~10 W flat at 10 W, 22–25 W at 20 W); follows slider, AC/battery, and game changes. A light frame-capped game (*Spelunky 2*, ~8 W) didn't drop to 7 W within 6 min. |
+| **TDP** | Yes — verified under sustained AVX2 load on battery (`RC74XA.303`): `FTBL=3 + MPMD=1` holds flat **7.0 / 9.9 / 20.0 / 28.0 / 35.0 W** (zero boost, auto fans ramping cleanly to ~4000 rpm at 35 W); built-in profiles hold Silent (~14 W), Balanced (26 → 21 → 17 W), Turbo (36 → 30 → 25 W). |
 | **Lights & Sleep pulse** | Yes — both stick rings follow colour/brightness/effects, Xbox LED toggles independently, sleep pulse works on charger and restores after short/long wakes. |
 | **Home VPN** | Yes — tested over 5G hotspot streaming from PC; switch toggles cleanly and detects home vs away. *(Lower bitrate away from home: a 4K 120 fps 113 Mbps stream fell behind after ~10 s.)* |
 | **Controller** | Partially — Xbox Elite ↔ DualSense Edge switching and Reconnect verified on X20 (~3 s each). Other target types and dead-controller recovery are tested against simulated InputPlumber. |
@@ -170,17 +169,21 @@ Found by dumping every side-effect-free WMI getter in Windows while toggling Tra
 - `DSTS` reads EC bit `TRSA` (ERAM offset `0xA1`, bit 6).
 - Persists across reboots.
 
-### TDP (`asus-armoury`)
+### Why Standard Linux TDP Sliders Fail on X20 (`FTBL=3 + MPMD=1` & `FMAE=1`)
 
-Writes `ppt_pl3_fppt`, `ppt_pl2_sppt`, and `ppt_pl1_spl` via `/sys/class/firmware-attributes/asus-armoury/` (clamped to firmware-reported bounds) and updates the platform profile (`quiet` < 13 W, `balanced` < 20 W, `performance` ≥ 20 W):
+On BIOS `RC74XA.303`, standard `asus-armoury` (`ppt_pl1_spl` / `ppt_pl2_sppt` / `ppt_pl3_fppt`) and legacy `asus-nb-wmi` PPT writes are **completely ignored by the EC** whenever the thermal policy is in a preset profile (`FTBL ∈ {0, 1, 2}`) with automatic fans (`FMAE = 0`). As a result, every Linux TDP slider that only writes `platform_profile` + `asus-armoury` runs ASUS's fixed profile presets instead (`Silent` ~14 W, `Balanced` 26 → 21 → 17 W, `Turbo` 36 → 30 → 25 W on battery) — which is why raising a slider past 19 W jumped straight to 35 W boost dropping to 25 W.
 
-| Attribute | X20 Range |
-|---|---|
-| `ppt_pl1_spl` (sustained) | `7–35 W` |
-| `ppt_pl2_sppt` (slow) | `13–45 W` |
-| `ppt_pl3_fppt` (fast) | `19–55 W` |
+Disassembling the `RC74XA.303` DSDT and testing under sustained load revealed the two EC modes that actually enforce custom PPT limits (`0x001200A3` SPL, `0x001200A0` SPPT, `0x001200C1` FPPT; bit 16 sets `EC0.MPMD`):
 
-Default when unset: `15 W` on battery, max (`35 W`) on charger.
+| EC State (`FTBL`, `FMAE`, `MPMD`) | Interface | Fans | Behaviour (measured on battery, `RC74XA.303`) |
+|---|---|---|---|
+| `FTBL ∈ {0,1,2}`, `FMAE=0`, `MPMD=0` | Standard `platform_profile` + `asus-armoury` | Auto | **PPT writes ignored** — preset curves only |
+| **`FTBL=3`, `FMAE=0`, `MPMD=1`** | `DEVS 0x00120075 3` + `DEVS 0x001200C1/A0/A3 (0x10000 \| W)` | **Firmware Auto** | **Exact flat TDP `7–35 W`** (`7.0 / 9.9 / 20.0 / 28.0 / 35.0 W`, zero boost, even below `asus-armoury`'s 13/19 W floors; auto fans ramp smoothly) |
+| **`FTBL ∈ {0,1,2}`, `FMAE=1`, `MPMD=0`** | Custom fan curve (`pwm1_enable=1` → `0x00110024`) + `asus-armoury` | Custom curve | **Exact custom TDP `7–35 W`** (Armoury Crate Manual Mode; mainline `asus-armoury.h` omits `.requires_fan_curve = true` for `RC74XA`) |
+| `FTBL=3`, `FMAE=1`, `MPMD=1` | `DEVS 0x00120075 3` + custom fan curve + `DEVS` bit 16 | Custom curve | **Exact custom TDP `7–35 W`** with custom fan curve |
+| `FTBL ∈ {0,1,2}`, `FMAE=1`, `MPMD=1` | Built-in profile + custom fan curve + `DEVS` bit 16 | Custom curve | Follows the built-in profile instead of stale manual limits |
+
+In **Slider** mode, X20 Control Center uses `FTBL=3 + MPMD=1` (setting `SPL = SPPT = FPPT = W` for flat, boost-free power across `7–35 W` while keeping firmware auto fans, and re-applying any custom fan curve cleanly). Without debugfs, it falls back to `platform_profile`-first `asus-armoury` writes. Default when unset: `15 W` on battery, `35 W` on charger (or `Balanced` / `Turbo` in **Profiles** mode).
 
 ### Lights (Stick Rings & Xbox Button HID Protocol)
 
