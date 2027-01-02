@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-label="X20 Control Center — All-in-One Hardware Decky Plugin for the ROG Xbox Ally X20">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#091118"/>
+      <stop offset="52%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#141326"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="52%" stop-color="#06b6d4"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="16%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="84%" cy="62%" r="45%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ringL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="ringR" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="260" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="260" rx="18" fill="url(#grid)"/>
+  <rect width="1200" height="260" rx="18" fill="url(#glowL)"/>
+  <rect width="1200" height="260" rx="18" fill="url(#glowR)"/>
+  <rect x="1" y="1" width="1198" height="258" rx="17" fill="none" stroke="#334155" stroke-opacity="0.65" stroke-width="1.5"/>
+
+  <!-- Top accent bar -->
+  <rect x="44" y="28" width="96" height="4" rx="2" fill="url(#accent)"/>
+
+  <!-- Right hardware telemetry card (ROG Xbox Ally X20 RC74XA) -->
+  <g transform="translate(874, 34)" opacity="0.96">
+    <rect x="0" y="0" width="282" height="192" rx="14" fill="#0d1526" fill-opacity="0.86" stroke="#334155" stroke-width="1.2"/>
+    <text x="18" y="25" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" font-weight="700" letter-spacing="1.4">ROG XBOX ALLY X20 · RC74XA</text>
+
+    <!-- Stylized handheld body + Aura stick rings + Xbox LED -->
+    <g transform="translate(22, 40)">
+      <!-- Handheld shell -->
+      <rect x="0" y="8" width="238" height="92" rx="22" fill="#162033" stroke="#334155" stroke-width="1.4"/>
+      <!-- Center screen -->
+      <rect x="58" y="18" width="122" height="72" rx="6" fill="#09111d" stroke="#1e293b" stroke-width="1.2"/>
+      <!-- Screen telemetry bars -->
+      <text x="68" y="34" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">TDP  15.0W FLAT</text>
+      <rect x="68" y="40" width="102" height="5" rx="2.5" fill="#1e293b"/>
+      <rect x="68" y="40" width="48" height="5" rx="2.5" fill="#10b981"/>
+      <text x="68" y="59" fill="#22d3ee" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">BAT  80% EC CAP</text>
+      <rect x="68" y="65" width="102" height="5" rx="2.5" fill="#1e293b"/>
+      <rect x="68" y="65" width="82" height="5" rx="2.5" fill="#06b6d4"/>
+      <text x="68" y="83" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5">FAN AUTO · 3000 RPM</text>
+
+      <!-- Left Aura RGB stick ring -->
+      <circle cx="29" cy="44" r="15" fill="#0f172a" stroke="url(#ringL)" stroke-width="3.2"/>
+      <circle cx="29" cy="44" r="8" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+      <!-- D-pad hint -->
+      <rect x="24" y="68" width="10" height="4" rx="1" fill="#475569"/>
+      <rect x="27" y="65" width="4" height="10" rx="1" fill="#475569"/>
+      <!-- Green Xbox LED button -->
+      <circle cx="48" cy="24" r="4.5" fill="#10b981" fill-opacity="0.28"/>
+      <circle cx="48" cy="24" r="2.6" fill="#4ade80"/>
+
+      <!-- Right ABXY dots -->
+      <circle cx="209" cy="30" r="2.4" fill="#64748b"/>
+      <circle cx="209" cy="42" r="2.4" fill="#64748b"/>
+      <circle cx="203" cy="36" r="2.4" fill="#64748b"/>
+      <circle cx="215" cy="36" r="2.4" fill="#64748b"/>
+      <!-- Right Aura RGB stick ring -->
+      <circle cx="209" cy="68" r="15" fill="#0f172a" stroke="url(#ringR)" stroke-width="3.2"/>
+      <circle cx="209" cy="68" r="8" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+    </g>
+
+    <text x="18" y="174" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">EC 0x120057 · FTBL=3 · HID 0b05:1b4c</text>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="44" y="88" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="50" font-weight="800" letter-spacing="-1.2">X20 Control Center</text>
+  <text x="44" y="125" fill="#cbd5e1" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="19.5" font-weight="400">
+    All-in-One Hardware Decky Plugin for the ROG Xbox Ally X20
+  </text>
+  <text x="44" y="153" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5">
+    Replaces SimpleDeckyTDP · HueSync · DeckyPlumber — plus working X20 EC fixes
+  </text>
+
+  <!-- Stat pills -->
+  <g transform="translate(44, 182)" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <rect x="0" y="0" width="188" height="44" rx="10" fill="#1e293b" fill-opacity="0.88" stroke="#334155"/>
+    <text x="14" y="19" fill="#4ade80" font-size="15" font-weight="700">7–35 W Flat TDP</text>
+    <text x="14" y="35" fill="#94a3b8" font-size="11.5">Zero boost · Auto fans</text>
+
+    <rect x="202" y="0" width="188" height="44" rx="10" fill="#1e293b" fill-opacity="0.88" stroke="#334155"/>
+    <text x="216" y="19" fill="#22d3ee" font-size="15" font-weight="700">Real 80% Limit</text>
+    <text x="216" y="35" fill="#94a3b8" font-size="11.5">EC bit-7 apply + 65 W cap</text>
+
+    <rect x="404" y="0" width="188" height="44" rx="10" fill="#1e293b" fill-opacity="0.88" stroke="#334155"/>
+    <text x="418" y="19" fill="#fb923c" font-size="15" font-weight="700">RGB + Xbox LED</text>
+    <text x="418" y="35" fill="#94a3b8" font-size="11.5">Direct HID · Sleep pulse</text>
+
+    <rect x="606" y="0" width="188" height="44" rx="10" fill="#1e293b" fill-opacity="0.88" stroke="#334155"/>
+    <text x="620" y="19" fill="#f8fafc" font-size="15" font-weight="700">Zero-Build QAM</text>
+    <text x="620" y="35" fill="#94a3b8" font-size="11.5">Auto-imports old plugins</text>
+  </g>
+</svg>
